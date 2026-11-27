@@ -9,9 +9,11 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 import threading
 import time
 import uuid
+import zlib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -297,6 +299,94 @@ class _Media(HTMLParser):
             self.other = True
 
 
+def _paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+
+
+def _flatten_png_white(data):
+    """Composite transparent PNGs onto white so vision backends don't render black-on-black."""
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return data
+    try:
+        pos, ihdr, plte, trns, idat = 8, None, None, None, bytearray()
+        while pos + 8 <= len(data):
+            length, tag = struct.unpack('>I4s', data[pos:pos + 8])
+            chunk = data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if tag == b'IHDR':
+                ihdr = chunk
+            elif tag == b'PLTE':
+                plte = chunk
+            elif tag == b'tRNS':
+                trns = chunk
+            elif tag == b'IDAT':
+                idat.extend(chunk)
+            elif tag == b'IEND':
+                break
+        if not ihdr or len(ihdr) != 13 or not idat:
+            return data
+        w, h, depth, ctype, comp, filt, interlace = struct.unpack('>IIBBBBB', ihdr)
+        if depth != 8 or comp != 0 or filt != 0 or interlace != 0:
+            return data
+        if ctype not in (4, 6) and not (ctype == 3 and trns is not None and plte):
+            return data
+        bpp = {3: 1, 4: 2, 6: 4}[ctype]
+        stride = w * bpp
+        raw = zlib.decompress(bytes(idat))
+        if len(raw) != h * (1 + stride):
+            return data
+        prev = bytearray(stride)
+        rgb = bytearray()
+        for y in range(h):
+            start = y * (1 + stride)
+            ftype = raw[start]
+            row = bytearray(raw[start + 1:start + 1 + stride])
+            if ftype == 1:
+                for i in range(bpp, stride):
+                    row[i] = (row[i] + row[i - bpp]) & 0xFF
+            elif ftype == 2:
+                for i in range(stride):
+                    row[i] = (row[i] + prev[i]) & 0xFF
+            elif ftype == 3:
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+            elif ftype == 4:
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    up_left = prev[i - bpp] if i >= bpp else 0
+                    row[i] = (row[i] + _paeth(left, prev[i], up_left)) & 0xFF
+            elif ftype != 0:
+                return data
+            prev = row
+            rgb.append(0)
+            if ctype == 6:
+                for i in range(0, stride, 4):
+                    r, g, b, a = row[i], row[i + 1], row[i + 2], row[i + 3]
+                    inv = 255 - a
+                    rgb.extend(((r * a + 255 * inv + 127) // 255, (g * a + 255 * inv + 127) // 255, (b * a + 255 * inv + 127) // 255))
+            elif ctype == 4:
+                for i in range(0, stride, 2):
+                    c = (row[i] * row[i + 1] + 255 * (255 - row[i + 1]) + 127) // 255
+                    rgb.extend((c, c, c))
+            else:
+                for idx in row:
+                    r, g, b = plte[idx * 3:idx * 3 + 3]
+                    a = trns[idx] if idx < len(trns) else 255
+                    inv = 255 - a
+                    rgb.extend(((r * a + 255 * inv + 127) // 255, (g * a + 255 * inv + 127) // 255, (b * a + 255 * inv + 127) // 255))
+
+        def _chunk(tag, body):
+            return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag + body) & 0xFFFFFFFF)
+
+        new_ihdr = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)
+        return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', new_ihdr) + _chunk(b'IDAT', zlib.compress(bytes(rgb), 6)) + _chunk(b'IEND', b'')
+    except Exception:
+        return data
+
+
 def _question_input(question, vision):
     if question.get('type') not in ('single', 'multiple', 'judgment', 'blank', 'essay'):
         raise AIError('此题型需手动作答')
@@ -332,8 +422,12 @@ def _question_input(question, vision):
             raise AIError('题目图片过大')
         data = image.read_bytes()
         mime = engine.image_mime(data)
+        if not mime:
+            raise AIError('题目图片格式或大小不支持')
+        if mime == 'image/png':
+            data = _flatten_png_white(data)
         size += len(data)
-        if not mime or size > 8 * 1024 * 1024:
+        if size > 8 * 1024 * 1024:
             raise AIError('题目图片格式或大小不支持')
         images.append({'mime': mime, 'data': base64.b64encode(data).decode('ascii'), 'location': location})
     if not question.get('text', '').strip() and not images:
