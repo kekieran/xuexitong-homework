@@ -715,7 +715,7 @@ def collect_notices(context, state, stats, *, _sink=None):
             existing = match_record(state['assignments'], item)
             if not existing and is_stale_old_row(item):
                 continue
-            c_id, cl_id = course_ids(item)
+            c_id, cl_id = course_ids(item) or ('', '')
             if c_id and cl_id and _sink is None:
                 cm = course_meta.get(f'{c_id}:{cl_id}')
                 if isinstance(cm, dict):
@@ -1029,7 +1029,7 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
     protected_course_keys = set()
     existing_latest_by_course = {}
     for k, r in records_view.items():
-        c_id, cl_id = course_ids(r)
+        c_id, cl_id = course_ids(r) or ('', '')
         if not c_id or not cl_id:
             continue
         ck = f'{c_id}:{cl_id}'
@@ -1554,7 +1554,7 @@ def _collect_top_level_parallel(context, state, stats):
     skipped_dormant = set(course_meta_out.get('skipped_dormant') or ())
     woken_dormant_pairs = set()
     for _kind, payload in notice_items:
-        c_id, cl_id = course_ids(payload)
+        c_id, cl_id = course_ids(payload) or ('', '')
         if c_id and cl_id:
             cm = state.setdefault('course_meta', {}).get(f'{c_id}:{cl_id}')
             if isinstance(cm, dict):
