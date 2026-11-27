@@ -1066,11 +1066,12 @@ dialog::backdrop{background:rgba(31,30,29,.26);backdrop-filter:blur(3px)}
 #ai-settings-body .side-sheet.closing{animation:drawer-out .15s var(--in) forwards;pointer-events:none}
 @keyframes drawer-in{from{opacity:0;transform:translateX(28px)}to{opacity:1;transform:none}}
 @keyframes drawer-out{to{opacity:0;transform:translateX(20px)}}
-.sh-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
+.sh-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px 12px;border-bottom:1px solid var(--line);background:var(--surface);flex-shrink:0}
 .sh-title h3{margin:0;font-family:var(--serif);font-size:19px;font-weight:400}
 .sh-title small{font-size:12px;color:var(--muted)}
 .sh-form{display:flex;flex-direction:column;flex:1;min-height:0}
 .sh-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px 18px 18px;display:flex;flex-direction:column;gap:12px}
+.sh-body>*{flex-shrink:0}
 .ai-providers.prov-seg{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px;padding:4px;border-radius:var(--r);background:var(--surface);border:1px solid var(--line);position:relative}
 .ai-provider{min-height:32px;padding:3px 4px;border:0;border-radius:var(--r-sm);background:transparent;color:var(--muted);font-size:12px;font-weight:500;justify-content:center;cursor:pointer;position:relative;z-index:1;white-space:nowrap}
 .ai-provider:hover:not(:disabled){color:var(--text)}
