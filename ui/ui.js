@@ -3,7 +3,7 @@
 const $ = s => document.querySelector(s);
 const token = $('meta[name="app-token"]').content;
 const GROUPS = {active: '待完成', review: '待核实', history: '历史'};
-const TYPES = {single: '单选题', multiple: '多选题', judgment: '判断题', blank: '填空题', essay: '简答题', upload: '附件题', unsupported: '未识别题型'};
+const TYPES = {single: '单选题', multiple: '多选题', judgment: '判断题', blank: '填空题', essay: '简答题', upload: '附件题', compound: '复合题', matching: '连线题', ordering: '排序题', oral: '口语题', coding: '程序题', unsupported: '未识别题型'};
 const SITES = {chaoxing: '学习通主站', school: '学校学习通'};
 const SUBS = {
   review: [['all', '全部'], ['deadline', '截止时间待核实'], ['status', '提交状态待核实']],
@@ -27,6 +27,7 @@ const S = {
   firstListAnimated: false, tabDir: 0, tabSeq: 0, tabTimer: 0, tabSwapEnter: false, prevCounts: null,
   addedKeys: null, deadlineChangedKeys: null,
   waveState: '', acctRevealState: '',
+  skel: {on: false, revealed: new Set()}, skelEndTimer: 0, reread: {key: null, on: false, endAt: 0},
   watchingSub: new Map(), subCheckBusyKey: null, subCheckSeq: 0,
   navDir: '', prevDoneDots: new Map(), aiHintKeys: new Map(),
   welcomeAnimated: false, bellRingUntil: 0, remOpenedKey: null,
@@ -320,6 +321,16 @@ function left(ms) {
   return `还剩 ${Math.max(1, m)} 分钟`;
 }
 function due(r) {
+  if (r.lifecycle_status === 'not_started' || r.status === 'not_started') {
+    const s = parseDate(r.start);
+    const label = s ? `未开始 · ${pad(s.getMonth() + 1)}月${pad(s.getDate())}日 ${hm(s)} 开放` : '尚未开放';
+    return {text: label, short: s ? `${pad(s.getMonth() + 1)}月${pad(s.getDate())}日开放` : '尚未开放', tone: ''};
+  }
+  if (r.lifecycle_status === 'overdue_open' || r.availability === 'overdue_open') {
+    const sup = parseDate(r.supplement_deadline);
+    const text = sup ? `已过期，可补交（${stamp(r.supplement_deadline)} 补交截止）` : '已过期，可补交';
+    return {text, short: '可补交', tone: 'urgent'};
+  }
   const d = parseDate(r.deadline);
   if (!d) {
     if (r.deadline_kind === 'none') return {text: '平台未设置截止时间', short: '不限截止', tone: ''};
@@ -339,15 +350,24 @@ function reviewReasons(r) {
   return out;
 }
 function statusInfo(r) {
-  if (r.local_settings?.completed) return {label: '已完成 · 本机标记', tone: 'muted'};
-  if (r.group === 'active') return {label: '未截止 · 未提交', tone: 'ok'};
+  if (r.local_settings?.completed || r.local_settings?.resolution === 'mark_completed') return {label: '已完成 · 本机标记', tone: 'muted'};
+  if (r.local_settings?.resolution === 'dismiss_notice') return {label: '已忽略通知', tone: 'muted'};
+  if (r.group === 'active') {
+    if (r.lifecycle_status === 'redo') return {label: r.status_label || '退回待重做', tone: 'warn'};
+    if (r.lifecycle_status === 'overdue_open' || r.availability === 'overdue_open') return {label: '已过期，可补交', tone: 'warn'};
+    if (r.lifecycle_status === 'not_started' || r.status === 'not_started') return {label: r.status_label || '尚未开放', tone: 'muted'};
+    if (r.status_source === 'inferred') return {label: r.status_label || `推断（依据：${r.inferred_basis || '多路径验证'}）`, tone: 'ok'};
+    return {label: '未截止 · 未提交', tone: 'ok'};
+  }
   if (r.group === 'review') {
+    if (r.review_prompt) return {label: r.review_reason === 'deadline' ? '截止时间待核实' : '信息待核实', tone: 'warn'};
     const reasons = reviewReasons(r).map(x => x === 'deadline' ? '截止时间待核实' : '提交状态待核实');
     return {label: reasons.join(' · ') || '信息待核实', tone: 'warn'};
   }
   if (r.status === 'submitted') return {label: '已提交', tone: 'muted'};
-  if (r.availability === 'closed') return {label: '平台已关闭', tone: 'muted'};
-  return {label: '已截止', tone: 'muted'};
+  if (r.lifecycle_status === 'closed_unsubmitted' || r.availability === 'closed') return {label: '已过期未交', tone: 'muted'};
+  if (r.status_source === 'inferred') return {label: r.status_label || `推断（依据：${r.inferred_basis || '多路径验证'}）`, tone: 'muted'};
+  return {label: '已过期未交', tone: 'muted'};
 }
 function matchesSub(r, id) {
   if (id === 'all') return true;
@@ -367,6 +387,9 @@ function sorter(group) {
   };
 }
 function sectionOf(r) {
+  if (r.lifecycle_status === 'overdue_open' || r.availability === 'overdue_open') return '已过期 · 可补交';
+  if (r.lifecycle_status === 'not_started' || r.status === 'not_started') return '尚未开放';
+  if (r.lifecycle_status === 'redo') return '退回待重做';
   const d = parseDate(r.deadline);
   if (!d) return '不限截止时间';
   const diff = d - Date.now();
@@ -840,10 +863,7 @@ function renderList() {
   list.scrollTop = prevScroll;
   placeListSel(sel, !entering);
   if (entering) restartAnim(list, 'tab-entering');
-  if (S.job.busy && S.job.action === 'refresh' && !S.jobKey) {
-    list.querySelectorAll('.item').forEach((n, i) => { n.style.setProperty('--i', String(Math.min(i, 8))); n.classList.add('wave'); });
-    syncScanningRows(S.refreshUi.course);
-  }
+  if (S.job.busy && S.job.action === 'refresh' && !S.jobKey) applySkelToList();
 }
 function placeListSel(sel, animate = true) {
   const item = $('#assignment-list .item[aria-current="true"]');
@@ -886,6 +906,7 @@ function listItem(r, idx = 0, firstIn = false, tabDir = 0, filterEnter = false, 
   b.dataset.key = r.key;
   b.dataset.course = r.course || '';
   if (r.key === S.key) b.setAttribute('aria-current', 'true');
+  if (S.skel?.on && S.skel.revealed.has(r.key)) b.classList.add('sk-rv');
   // New or changed since the last refresh: continue the highlight where it was
   // even if the list is rebuilt mid-animation.
   const addedAge = S.addedKeys?.has(r.key) ? Date.now() - S.addedKeys.get(r.key) : FRESH_MS;
@@ -1234,26 +1255,78 @@ function parseRefreshProgress() {
   if (m) {
     const idx = Math.max(1, Number(m[1])), total = Math.max(idx, Number(m[2])), course = m[3].trim();
     const pct = Math.max(S.refreshUi.pct || 0.14, Math.min(0.86, 0.16 + 0.64 * (idx / total)));
-    return {pct, course, label: '核对 ' + course, countText: `${idx}/${total}`};
+    return {pct, course, idx, total, label: '核对 ' + course, countText: `${idx}/${total}`};
   }
   m = msg.match(/^正在核对[：:](.+?)(?:\s*\/\s*(.+))?$/);
   if (m) {
     const course = m[1].trim();
     const pct = Math.max(S.refreshUi.pct || 0.68, Math.min(0.95, 0.72 + Math.min(0.22, sec * 0.015)));
-    return {pct, course, label: '核对 ' + course, countText: sec + 's'};
+    return {pct, course, phase: 'detail', label: '核对 ' + course, countText: sec + 's'};
   }
   const pct = Math.max(S.refreshUi.pct || 0.12, Math.min(0.42, 0.15 + sec * 0.025));
   return {pct, course: '', label: msg || '正在连接学习通…', countText: sec > 0 ? sec + 's' : ''};
 }
-function syncScanningRows(courseName) {
-  const list = $('#assignment-list');
-  if (!list) return;
-  const target = (courseName || '').trim();
-  list.querySelectorAll('.item').forEach(node => {
-    const c = (node.dataset.course || '').trim();
-    const match = !!target && !!c && (c === target || c.includes(target) || target.includes(c));
-    node.classList.toggle('scan', match);
+/* ---------- 全部刷新：全局骨架 ----------
+ * 刷新开始时，所有会被刷新的数据（分组计数、作业列表、详情的截止/状态、底部状态、首页统计）
+ * 同时变成骨架；课程核对进度推进时，对应作业行逐个显影；当前打开的作业所在课程显影时，
+ * 详情的截止/状态同步恢复；刷新结束时其余部分一起显影。题目不受全部刷新影响，只变淡。 */
+const sameCourse = (a, b) => {
+  a = (a || '').trim(); b = (b || '').trim();
+  return !!a && !!b && (a === b || a.includes(b) || b.includes(a));
+};
+function skelStart() {
+  S.skel = {on: true, revealed: new Set()};
+  const app = $('#app');
+  app.classList.remove('rf-ending', 'rf-cur-rv');
+  app.classList.add('rf-global');
+  document.querySelectorAll('#assignment-list .item').forEach(n => n.classList.remove('sk-rv', 'sk-dev', 'sk-link'));
+}
+function skelEnd() {
+  if (!S.skel?.on) return;
+  S.skel.on = false;
+  const app = $('#app');
+  document.querySelectorAll('#assignment-list .item:not(.sk-rv)').forEach(n => n.classList.add('sk-dev'));
+  app.classList.remove('rf-global');
+  app.classList.add('rf-ending');
+  clearTimeout(S.skelEndTimer);
+  S.skelEndTimer = setTimeout(() => {
+    app.classList.remove('rf-ending', 'rf-cur-rv');
+    document.querySelectorAll('#assignment-list .item').forEach(n => n.classList.remove('sk-rv', 'sk-dev', 'sk-link'));
+  }, 900);
+}
+// 根据刷新进度决定哪些作业已经核对完：消息里点名的课程直接显影；并发刷新时消息可能被跳过，
+// 再按“已完成课程数 / 总课程数”的比例从上到下补齐，保证骨架显影的节奏与进度一致。
+function skelReveal(info) {
+  const sk = S.skel;
+  if (!sk?.on) return;
+  const items = [...document.querySelectorAll('#assignment-list .item[data-key]')];
+  if (info?.phase === 'detail') {
+    S.records.forEach(r => sk.revealed.add(r.key));
+  } else if (info?.course) {
+    S.records.forEach(r => { if (sameCourse(r.course, info.course)) sk.revealed.add(r.key); });
+    if (info.total) {
+      const target = Math.ceil(items.length * Math.min(1, info.idx / info.total));
+      let count = items.filter(n => sk.revealed.has(n.dataset.key)).length;
+      for (const n of items) {
+        if (count >= target) break;
+        if (!sk.revealed.has(n.dataset.key)) { sk.revealed.add(n.dataset.key); count++; }
+      }
+    }
+  }
+  applySkelToList();
+}
+function applySkelToList() {
+  const sk = S.skel;
+  if (!sk?.on) return;
+  const app = $('#app');
+  document.querySelectorAll('#assignment-list .item[data-key]').forEach(n => {
+    if (sk.revealed.has(n.dataset.key) && !n.classList.contains('sk-rv')) n.classList.add('sk-rv', 'sk-dev');
   });
+  if (S.key && sk.revealed.has(S.key) && !app.classList.contains('rf-cur-rv')) {
+    app.classList.add('rf-cur-rv');
+    const row = document.querySelector(`#assignment-list .item[data-key="${CSS.escape(S.key)}"]`);
+    if (row) restartAnim(row, 'sk-link');
+  }
 }
 function renderRefreshButton(refreshing) {
   const refresh = $('#refresh');
@@ -1275,15 +1348,19 @@ function renderRefreshButton(refreshing) {
     refresh.classList.add('is-busy');
     refresh.classList.remove('fin', 'fin-warn');
     if (fill) fill.style.transform = `scaleX(${info.pct.toFixed(3)})`;
-    if (ic.dataset.icon !== 'refresh-spin') { ic.dataset.icon = 'refresh-spin'; ic.replaceChildren(icon('refresh', 'spin')); }
+    if (ic.dataset.icon !== 'skel-build') {
+      ic.dataset.icon = 'skel-build';
+      const bars = el('span', 'rf-mbars');
+      bars.append(el('i'), el('i'), el('i'));
+      ic.replaceChildren(bars);
+    }
     if (tx.textContent !== info.label) tx.textContent = info.label;
     if (cnt.textContent !== info.countText) cnt.textContent = info.countText;
     if (badge) badge.hidden = true;
-    syncScanningRows(info.course);
+    skelReveal(info);
     return;
   }
 
-  syncScanningRows('');
   if (S.refreshUi.phase === 'fin') {
     refresh.classList.remove('is-busy');
     refresh.classList.add('fin');
@@ -1363,34 +1440,53 @@ function renderSyncLine() {
     line.append(el('span', '', S.lastSuccess ? '更新于 ' + stamp(S.lastSuccess) : '尚未更新'));
   }
   const refresh = $('#refresh'), refreshing = S.job.busy && S.job.action === 'refresh' && !S.jobKey;
+  syncListWave(refreshing);
+  syncReread();
   renderRefreshButton(refreshing);
   refresh.setAttribute('aria-busy', String(refreshing));
   refresh.disabled = S.job.busy || !S.online;
   refresh.title = !S.online ? '网络不可用' : refreshing ? '正在刷新作业…' : S.job.busy ? '请等待当前操作完成' : '更新所有课程的作业列表、截止时间和提交状态';
   $('#assignment-list').classList.toggle('refreshing', refreshing);
   $('#detail').classList.toggle('is-refreshing', refreshing);
-  syncListWave(refreshing);
   setRail(S.job.busy);
   renderSyncBadge();
 }
 function syncListWave(refreshing) {
-  const list = $('#assignment-list');
-  if (!list) return;
   if (refreshing) {
     if (S.waveState === 'on') return;
     S.waveState = 'on';
-    list.querySelectorAll('.item').forEach((n, i) => { n.style.setProperty('--i', String(Math.min(i, 8))); n.classList.add('wave'); });
+    skelStart();
     return;
   }
   if (S.waveState === 'on') {
     S.waveState = 'settle';
-    list.querySelectorAll('.item.wave').forEach(n => n.classList.remove('wave'));
+    skelEnd();
     setTimeout(() => {
       if (S.waveState !== 'settle') return;
       S.waveState = '';
       renderSyncBadge();
     }, 700);
   }
+}
+/* ---------- 单作业刷新：题目骨架回填 ----------
+ * 重新读取当前作业时，题目保留位置、内容变成骨架；读取完成后题目自上而下弹性回填。 */
+function syncReread() {
+  const r = record();
+  const on = !!(S.job.busy && S.job.action === 'refresh' && S.jobKey && r && S.jobKey === r.key && r.questions?.length);
+  $('#detail').classList.toggle('is-rereading', on);
+  if (on) { S.reread = {key: r.key, on: true, endAt: 0}; return; }
+  if (S.reread.on) {
+    S.reread.on = false;
+    S.reread.endAt = Date.now();
+    playRereadIn();
+  }
+}
+function playRereadIn() {
+  if (REDUCED_MOTION()) return;
+  document.querySelectorAll('#detail .question').forEach((q, i) => {
+    q.style.setProperty('--qi', String(Math.min(i, 8)));
+    restartAnim(q, 'rr-in');
+  });
 }
 
 /* Thin progress rail along the top edge while any job runs. */
@@ -1505,13 +1601,61 @@ function busyBanner() {
   b.append(elapsed);
   return b;
 }
+// Technical failures (TLS drops, timeouts, raw markers) mapped to a plain
+// reason and one next step. Order matters: the first match wins.
+const ERROR_KINDS = [
+  {test: /学校站点当前无法访问|学校站点(拒绝了连接|的地址无法解析|登录页打开超时)/, reason: '学校站点当前无法访问', hint: '当前网络连不上学校网站，学习通主站的作业不受影响；换到能打开学校网站的网络后再刷新。'},
+  {test: /过于频繁|HTTP 429|HTTP 503/, reason: '学习通暂时限制了访问', hint: '请求太快被限流了，等几分钟再刷新。'},
+  {test: /CERTIFICATE_VERIFY_FAILED|certificate verify/i, reason: '网站证书校验失败', hint: '当前网络可能拦截了加密连接，换个网络再试。'},
+  {test: /UNEXPECTED_EOF|EOF occurred|Connection reset|ConnectionReset|RemoteDisconnected|Connection aborted|WinError 1005[34]|连接被中断/i, reason: '网络连接被中断', hint: '网络不稳定，助手已自动重试过；稍后点「刷新全部」再试。'},
+  {test: /timed out|timeout|超时/i, reason: '网络响应超时', hint: '学习通响应较慢，稍后再刷新。'},
+  {test: /getaddrinfo|Name or service not known|NAME_NOT_RESOLVED|无法解析/i, reason: '无法连接到网站', hint: '检查网络是否连通后再刷新。'},
+  {test: /实验报告登录核对失败/, reason: '实验报告暂时读不到', hint: '稍后再刷新；一直这样时，打开作业网页看看能否访问。'},
+  {test: /LOGIN_REQUIRED|需要重新登录|请先登录/, reason: '需要重新登录', hint: '点左下角的账号重新登录，然后再刷新。'},
+];
+function explainError(text) {
+  const raw = String(text || '').trim();
+  const cut = raw.indexOf('：');
+  const course = cut > 0 && cut <= 40 && !/[:\[]/.test(raw.slice(0, cut)) ? raw.slice(0, cut) : '';
+  const detail = course ? raw.slice(cut + 1) : raw;
+  let kind = ERROR_KINDS.find(k => k.test.test(detail));
+  if (kind && kind.reason === '需要重新登录' && (S.auth?.unreachable || []).includes('school') && !/chaoxing\.com/.test(detail)) {
+    kind = ERROR_KINDS[0];
+  }
+  return {course, reason: kind ? kind.reason : detail, hint: kind ? kind.hint : ''};
+}
+function explainText(text) {
+  const e = explainError(text);
+  return e.hint ? `${e.reason}：${e.hint}` : e.reason;
+}
+function groupWarnings(warnings) {
+  const groups = new Map();
+  for (const w of warnings) {
+    const e = explainError(w);
+    const g = groups.get(e.reason) || {reason: e.reason, hint: e.hint, courses: new Set(), count: 0};
+    g.count++;
+    if (e.course) g.courses.add(e.course);
+    groups.set(e.reason, g);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
+}
 function warningsBanner(warnings) {
   const b = el('div', 'banner warn');
   b.append(icon('alert'));
   const d = el('details', 'banner-text');
-  d.append(el('summary', '', `上次更新有 ${warnings.length} 项未读取成功`));
-  const ul = el('ul');
-  for (const w of warnings) ul.append(el('li', '', w));
+  const groups = groupWarnings(warnings);
+  d.append(el('summary', '', groups.length === 1
+    ? `上次更新有 ${warnings.length} 项未读取成功：${groups[0].reason}`
+    : `上次更新有 ${warnings.length} 项未读取成功，涉及 ${groups.length} 种原因`));
+  const ul = el('ul', 'warn-groups');
+  for (const g of groups) {
+    const li = el('li');
+    const courses = [...g.courses];
+    const where = courses.length ? `（${courses.slice(0, 3).join('、')}${courses.length > 3 ? ` 等 ${courses.length} 门课` : ''}）` : '';
+    li.append(el('strong', '', g.reason + where));
+    if (g.hint) li.append(el('span', 'warn-hint', g.hint));
+    ul.append(li);
+  }
   d.append(ul);
   b.append(d);
   const actions = el('div', 'banner-actions');
@@ -1986,7 +2130,7 @@ function renderContentWarning(r) {
     ? notice('danger', 'lock', '该课程的平台需要重新登录', ['登录后重新读取题目即可。'], [r.auth_platform === 'lab'
       ? btn('打开作业网页', 'btn-sm btn-primary', () => startAction('open', r.key))
       : btn('登录作业通', 'btn-sm btn-primary', openLogin)])
-    : notice('danger', 'alert', '题目读取失败', [r.content_error], [rereadButton(r)]));
+    : notice('danger', 'alert', '题目读取失败', [explainText(r.content_error)], [rereadButton(r)]));
 }
 function renderSubWatchBar(r) {
   const watch = S.watchingSub.get(r.key);
@@ -2023,6 +2167,9 @@ function renderDetail(r, draft, keep = false) {
   const hero = el('header', 'hero'), top = el('div', 'hero-top'), titles = el('div', 'hero-titles');
   titles.append(el('div', 'hero-course', r.title || '未命名作业'), el('h1', '', r.course || '未命名课程'));
   const tools = el('div', 'hero-tools');
+  if (live && r.source_kind === 'lab_report') {
+    tools.append(Object.assign(btn('打开原网页', 'btn-quiet btn-sm', () => startAction('open', r.key), 'arrow'), {disabled: S.job.busy || !S.online}));
+  }
   tools.append(btn('管理作业', 'btn-quiet btn-sm', () => openAssignmentManager(r), 'settings'));
   top.append(titles, tools);
   hero.append(top);
@@ -2039,7 +2186,11 @@ function renderDetail(r, draft, keep = false) {
   if (live) {
     if (!r.questions?.length) facts.append(fact('题目待读取', 'warn'));
     const meta = el('span', 'fact-meta');
-    if (r.content_last_read) meta.append(el('span', '', '读取于 ' + stamp(r.content_last_read)));
+    const listAt = r.list_checked_at || r.status_checked_at;
+    const parts = [];
+    if (listAt) parts.push('状态核对于 ' + stamp(listAt));
+    if (r.content_last_read) parts.push('题目读取于 ' + stamp(r.content_last_read));
+    if (parts.length) meta.append(el('span', '', parts.join(' · ')));
     facts.append(meta);
   }
   hero.append(facts);
@@ -2066,16 +2217,95 @@ function renderDetail(r, draft, keep = false) {
     col.append(bar);
   }
   if (r.group === 'review') {
-    const lines = reviewReasons(r).map(x => x === 'deadline' ? '截止时间不确定，不会计入待完成。' : '无法确认是否已提交。');
-    col.append(notice('warn', 'alert', '信息待核实', lines, [
-      btn('设置截止时间', 'btn-sm', () => openAssignmentSettings(r, 'deadline'), 'calendar'),
-      btn('标为已完成', 'btn-sm btn-ghost', () => openAssignmentSettings(r, 'completed'), 'check'),
-    ]));
+    const lines = r.review_prompt ? [r.review_prompt] : reviewReasons(r).map(x => x === 'deadline' ? '截止时间不确定，不会计入待完成。' : '无法确认是否已提交。');
+    const resolve = async (resolution, label) => {
+      try {
+        const keys = [r.key, ...(r.merged_review_keys || [])];
+        await api('/api/assignment-settings', {key: r.key, keys, completed: resolution === 'mark_completed', resolution});
+        await load();
+        toast(label, 'ok');
+      } catch (e) { toast(e.message, 'error'); }
+    };
+    const btns = [
+      btn('确认仍需完成', 'btn-sm', () => resolve('confirm_active', '已确认仍需完成，移入待完成'), 'check'),
+      btn('标为已完成', 'btn-sm btn-ghost', () => resolve('mark_completed', '已标为已完成，移入历史'), 'check'),
+      btn('忽略此通知', 'btn-sm btn-ghost', () => resolve('dismiss_notice', '已忽略此通知'), 'x'),
+    ];
+    if (!parseDate(r.deadline) && r.deadline_kind !== 'none') {
+      btns.unshift(btn('设置截止时间', 'btn-sm', () => openAssignmentSettings(r, 'deadline'), 'calendar'));
+    }
+    col.append(notice('warn', 'alert', '信息待核实', lines, btns));
   }
   const warning = el('div'); warning.id = 'content-warning'; col.append(warning);
-  const issues = [...new Set([...(r.content_complete === false && r.questions?.length ? [`只读取到 ${r.questions.length} 道题，缺失的题目请在学习通完成。`] : []), ...(r.content_warnings || [])].filter(Boolean))];
+  const labInfoOnly = '已识别上传字段；具体实验要求和模板请在原网页核对';
+  const rawWarnings = r.source_kind === 'lab_report' && r.content_complete !== false && r.questions?.length
+    ? (r.content_warnings || []).filter(w => w !== labInfoOnly)
+    : (r.content_warnings || []);
+  const issues = [...new Set([...(r.content_complete === false && r.questions?.length ? [`只读取到 ${r.questions.length} 道题，缺失的题目请在学习通完成。`] : []), ...rawWarnings].filter(Boolean))];
   if (issues.length) col.append(notice('warn', 'alert', '题目可能不完整', issues, [rereadButton(r)]));
   else if (r.questions?.length && r.content_status && r.content_status !== 'ready') col.append(notice('info', 'info', '建议重新读取题目', [r.content_status], [rereadButton(r)]));
+  if (r.group_info?.status_label) {
+    col.append(notice('soft', 'info', '小组报告状态', [r.group_info.status_label]));
+  }
+  if (r.form_fields?.length) {
+    const fieldLines = r.form_fields.map((f, idx) => `${idx + 1}. ${f.label || f.alias}${f.required ? '（必填）' : ''}${f.has_value ? ' · 已有预填' : ''}`);
+    col.append(notice('soft', 'info', `在线表单字段（共 ${r.form_fields.length} 项）`, fieldLines));
+  }
+  if (r.compliance_card && Object.keys(r.compliance_card).length) {
+    const cc = r.compliance_card;
+    const specLines = [];
+    if (cc.total_score != null) specLines.push(`总分：${cc.total_score}`);
+    specLines.push(`补交策略：${cc.allow_makeup ? '支持补交' : '不支持逾期补交'}`);
+    if (cc.resubmit_limit != null) specLines.push(`重交次数限制：${cc.resubmit_limit}`);
+    if (cc.allowed_extensions) specLines.push(`允许格式：${Array.isArray(cc.allowed_extensions) ? cc.allowed_extensions.join(', ') : cc.allowed_extensions}`);
+    if (cc.max_files != null) specLines.push(`最多文件数：${cc.max_files}`);
+    if (cc.max_size != null) specLines.push(`单文件上限：${cc.max_size}`);
+    if (cc.namingRule || cc.renameName) specLines.push(`命名要求：${cc.namingRule || cc.renameName}`);
+    if (cc.requiredKeyword) specLines.push(`文件名关键词：${cc.requiredKeyword}`);
+    if (cc.remark) specLines.push(`备注：${cc.remark}`);
+    if (specLines.length) col.append(notice('soft', 'info', '提交规格与计分要求', specLines));
+  }
+  if (r.primary_material || r.course_materials?.length || r.checked_paths?.length) {
+    const matNotice = notice('soft', 'clip', r.primary_material ? '关联课程讲义' : '课程资料核查');
+    const matBody = matNotice.querySelector('.notice-body');
+    if (r.primary_material) {
+      const pm = r.primary_material;
+      matBody.append(el('p', '', `主参考资料：${pm.title || '课程讲义'}`));
+      if (pm.outline) matBody.append(el('p', 'muted', pm.outline));
+      const matLinks = el('div', 'links');
+      if (pm.cached_doc?.api_url) matLinks.append(externalLink(pm.cached_doc.api_url, '直开本地讲义'));
+      else if (pm.url && /^https?:\/\//i.test(pm.url)) matLinks.append(externalLink(pm.url, '打开讲义链接'));
+      if (matLinks.children.length) matBody.append(matLinks);
+    } else {
+      matBody.append(el('p', '', '平台未返回匹配的电子指导书或讲义。'));
+    }
+    if (r.checked_paths?.length) {
+      matBody.append(el('p', 'muted', '已核查路径：' + r.checked_paths.join(' → ')));
+    }
+    if (r.course_materials?.length) {
+      const fold = el('details', 'legacy');
+      fold.append(el('summary', '', `同课程公共实验资料（${r.course_materials.length} 项）`));
+      const ul = el('div', 'links');
+      for (const cm of r.course_materials) {
+        if (cm.url && /^https?:\/\//i.test(cm.url)) ul.append(externalLink(cm.url, cm.title || '课程资料'));
+        else ul.append(el('span', 'muted', cm.title || '课程资料'));
+      }
+      fold.append(ul);
+      matBody.append(fold);
+    }
+    col.append(matNotice);
+  }
+  if (r.extracted_docs?.length) {
+    const docNotice = notice('soft', 'clip', '已解析附件正文');
+    const docBody = docNotice.querySelector('.notice-body');
+    for (const d of r.extracted_docs) {
+      docBody.append(el('p', '', d.name || d.doc_id || '文档'));
+      if (d.extracted?.text) docBody.append(el('p', 'muted', d.extracted.text.slice(0, 400)));
+      else if (d.extracted?.reason) docBody.append(el('p', 'muted', d.extracted.reason));
+      if (d.api_url) docBody.append(externalLink(d.api_url, '本地直开 / 下载'));
+    }
+    col.append(docNotice);
+  }
 
   if (r.instructions_html || r.instructions_text) {
     const n = notice('soft', 'info', r.instructions_source === 'form_prefill' ? '表单预填说明' : '作业要求'), body = el('div', 'q-body');
@@ -2121,14 +2351,47 @@ function renderDetail(r, draft, keep = false) {
   }
 
   if (!r.questions?.length) {
-    const empty = el('div', 'empty'), ic = el('div', 'empty-icon');
-    ic.append(icon('inbox'));
-    empty.append(ic, el('h2', '', '还没有读取到题目'));
-    empty.append(el('p', '', r.content_status && r.content_status !== 'ready' ? r.content_status : '重新读取后即可在这里作答。'));
-    const row = el('div', 'notice-actions');
-    row.append(Object.assign(btn('重新读取题目', 'btn-primary', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online}));
-    empty.append(row);
-    col.append(empty);
+    if (r.degradation_card) {
+      const dc = r.degradation_card;
+      const deg = notice('warn', 'alert', '题目未能自动提取（降级信息）');
+      const degBody = deg.querySelector('.notice-body');
+      if (dc.missing_fields?.length) degBody.append(el('p', '', '缺少字段：' + dc.missing_fields.join('、')));
+      if (dc.tried_paths?.length) {
+        const pathText = dc.tried_paths.map(p => `${p.level} ${p.name}（${p.reason || '已尝试'}）`).join(' → ');
+        degBody.append(el('p', 'muted', '已尝试路径：' + pathText));
+      }
+      if (dc.screenshot_url && /^\/assets\/snap_/.test(dc.screenshot_url)) {
+        const img = el('img', 'snap-preview');
+        img.src = dc.screenshot_url;
+        img.alt = '核心区域截图兜底';
+        img.loading = 'lazy';
+        degBody.append(img);
+      }
+      const actions = el('div', 'notice-actions');
+      actions.append(Object.assign(btn('重新读取题目', 'btn-primary', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online}));
+      actions.append(Object.assign(btn('打开学习通页面', '', () => startAction('open', r.key), 'arrow'), {disabled: S.job.busy || !S.online}));
+      degBody.append(actions);
+      col.append(deg);
+    } else {
+      const empty = el('div', 'empty'), ic = el('div', 'empty-icon');
+      ic.append(icon('inbox'));
+      const isLab = r.source_kind === 'lab_report';
+      empty.append(ic, el('h2', '', isLab ? (r.child_tasks?.length ? '该作业为组合实验报告' : '在线表单 / 模板类实验报告') : '还没有读取到题目'));
+      empty.append(el('p', '', isLab
+        ? (r.child_tasks?.length ? '上方已列出各子项状态与入口，可逐项查看或前往提交。' : (r.content_status && r.content_status !== 'ready' ? r.content_status : '当前报告为在线动态表单或模板类型，上方已展示表单规格与关联资料。'))
+        : (r.content_status && r.content_status !== 'ready' ? r.content_status : '重新读取后即可在这里作答。')));
+      const row = el('div', 'notice-actions');
+      if (isLab) {
+        row.append(
+          Object.assign(btn('前往学习通填写', 'btn-primary', () => startAction('open', r.key), 'arrow'), {disabled: S.job.busy || !S.online}),
+          Object.assign(btn('重新读取题目', '', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online}),
+        );
+      } else {
+        row.append(Object.assign(btn('重新读取题目', 'btn-primary', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online}));
+      }
+      empty.append(row);
+      col.append(empty);
+    }
   } else {
     const nav = el('div', 'qnav'), label = el('div', 'qnav-label', '题号'), dots = el('div', 'qnav-dots');
     dots.setAttribute('aria-label', '题号导航');
@@ -2154,6 +2417,7 @@ function renderDetail(r, draft, keep = false) {
 
   detail.replaceChildren(col);
   if (entering) staggerView(col, true);
+  if (S.reread.key === r.key && !S.reread.on && Date.now() - S.reread.endAt < 800) playRereadIn();
   renderContentWarning(r);
   S.printed = fingerprint(r);
   $('#crumb').textContent = `${GROUPS[r.group]} · ${r.course || '未命名课程'}`;
@@ -2476,14 +2740,46 @@ function filesBlock(q, draft, key, prominent, onChange) {
       list.append(wrap);
     }
     justAddedId = null;
+    const labField = q.lab_field || null;
+    const maxBytes = labField?.max_bytes || MAX_FILE;
+    const maxMb = Math.round(maxBytes / (1024 * 1024));
+    const acceptExts = Array.isArray(labField?.accept) ? labField.accept.map(x => String(x).toLowerCase()) : [];
+    const maxFiles = Number(labField?.max_files || 0);
     hint.hidden = !prominent && !files.length;
-    hint.textContent = prominent
-      ? '单个文件不超过 30 MB，自动填入时会尝试上传。'
-      : '自动填入时会尝试上传附件。';
+    if (labField) {
+      const typeTip = acceptExts.length ? acceptExts.join(' / ').toUpperCase().replace(/\./g, '') + ' ' : '';
+      const countTip = maxFiles === 1 ? '仅限 1 个' : '可传多个';
+      hint.textContent = `${countTip} ${typeTip}文件（小于 ${maxMb} MB），点击“前往交作业”会自动上传到网页，随后在网页确认提交。`;
+    } else {
+      hint.textContent = prominent
+        ? `单个文件不超过 ${maxMb} MB，自动填入时会尝试上传。`
+        : '自动填入时会尝试上传附件。';
+    }
   };
+  const labField = q.lab_field || null;
+  const maxBytes = labField?.max_bytes || MAX_FILE;
+  const maxMb = Math.round(maxBytes / (1024 * 1024));
+  const acceptExts = Array.isArray(labField?.accept) ? labField.accept.map(x => String(x).toLowerCase()) : [];
+  const maxFiles = Number(labField?.max_files || 0);
   const upload = async fileList => {
     for (const file of [...fileList]) {
-      if (file.size > MAX_FILE) { toast(`“${file.name}”超过 30 MB，未添加`, 'error'); continue; }
+      const currentFiles = editable(q, draft).files || [];
+      if (maxFiles === 1 && currentFiles.length >= 1) {
+        toast('该题仅限上传 1 个文件，请先删除当前文件后再添加', 'warn');
+        break;
+      }
+      if (acceptExts.length) {
+        const dot = file.name.lastIndexOf('.');
+        const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : '';
+        if (!acceptExts.includes(ext)) {
+          toast(`“${file.name}”格式不符合要求，仅支持 ${acceptExts.join(' / ')}`, 'error');
+          continue;
+        }
+      }
+      if (labField ? file.size >= maxBytes : file.size > maxBytes) {
+        toast(`“${file.name}”${labField ? '未小于' : '超过'} ${maxMb} MB，未添加`, 'error');
+        continue;
+      }
       if (!file.size) { toast(`“${file.name}”是空文件，未添加`, 'error'); continue; }
       status.hidden = false;
       status.replaceChildren(icon('loader'), el('span', '', `正在添加 ${file.name}…`));
@@ -2505,7 +2801,8 @@ function filesBlock(q, draft, key, prominent, onChange) {
   };
   const input = el('input');
   input.type = 'file';
-  input.multiple = true;
+  if (acceptExts.length) input.accept = acceptExts.join(',');
+  input.multiple = maxFiles !== 1;
   input.onchange = async () => { const files = [...input.files]; input.value = ''; await upload(files); };
   box.append(list, status);
   if (prominent) {
@@ -2556,7 +2853,8 @@ function renderSave() {
 function fillBlocker(r) {
   if (r.group === 'history') return '这份作业已截止或已提交';
   if (r.group === 'review') return '作业信息待核实';
-  if (!r.questions?.length) return '还没有读取到题目';
+  if (r.lifecycle_status === 'not_started' || r.status === 'not_started') return '作业尚未开放';
+  if (!r.questions?.length && r.source_kind !== 'lab_report') return '还没有读取到题目';
   if (!S.online) return '网络不可用';
   if (S.auth?.state === 'login_required') return '请先登录作业通';
   return '';
@@ -2574,12 +2872,19 @@ function renderDock(r) {
   setDock(true);
   const card = el('div', 'dock-card'), row = el('div', 'dock-row'), progress = el('div', 'dock-progress'), actions = el('div', 'dock-actions');
   const busy = S.job.busy, act = S.job.action, mine = S.jobKey === r.key;
-  const ring = el('span', 'ring'), checkEl = el('span', 'ring-check'), text = el('div', 'dock-text'), count = el('strong', '', r.questions?.length ? '' : '题目待读取');
+  const isLab = r.source_kind === 'lab_report';
+  const labNoQuestions = isLab && !r.questions?.length;
+  const ring = el('span', 'ring'), checkEl = el('span', 'ring-check'), text = el('div', 'dock-text'), count = el('strong', '', r.questions?.length ? '' : (labNoQuestions ? '需在原网页填写' : '题目待读取'));
   checkEl.append(icon('check'));
   ring.append(checkEl);
   count.id = 'dock-count';
   const blocker = fillBlocker(r);
-  const sub = el('span', blocker && !busy ? 'warn' : '', blocker && !busy ? '暂不能填入：' + blocker : '填入后需在学习通提交');
+  const readySub = labNoQuestions
+    ? '点击右侧按钮将自动登录并打开原网页'
+    : (isLab
+      ? (r.online_attachments?.length ? '网页已有上传文件，如需替换请打开原网页操作' : '点击“前往交作业”自动上传到网页，随后在网页提交')
+      : '填入后需在学习通提交');
+  const sub = el('span', blocker && !busy ? 'warn' : '', blocker && !busy ? '暂不能填入：' + blocker : readySub);
   text.append(count, sub);
   progress.append(ring, text);
   const rereading = busy && act === 'refresh' && mine;
@@ -2587,7 +2892,7 @@ function renderDock(r) {
   reread.title = '只重新读取这份作业的题目，不影响其他作业';
   reread.disabled = busy || !S.online;
   const going = busy && mine && ['open', 'fill'].includes(act);
-  const open = btn(going ? (act === 'fill' ? '正在填入…' : '正在打开…') : '前往交作业', 'btn-primary', () => goToAssignment(r), going ? 'loader' : 'arrow');
+  const open = btn(going ? (act === 'fill' ? '正在填入…' : '正在打开…') : (labNoQuestions ? '打开原网页' : '前往交作业'), 'btn-primary', () => goToAssignment(r), going ? 'loader' : 'arrow');
   open.disabled = busy || !S.online;
   actions.append(reread, open);
   const aiButton = window.HomeworkAI?.taskButton(r);
@@ -2859,7 +3164,7 @@ function onJobDone(job, key) {
     if (!key) setOutcome(failed ? 'error' : /部分/.test(job.message || '') ? 'warn' : 'ok');
     if (failed) {
       if (!key) { S.refreshUi.phase = ''; renderRefreshButton(false); }
-      const msg = job.message || '刷新失败', named = /刷新失败/.test(msg);
+      const msg = explainText(job.message || '刷新失败'), named = /刷新失败/.test(msg);
       return toast(msg, 'error', {title: named ? msg : '刷新失败', detail: named ? '' : msg, action: {label: '重试', onClick: () => startAction('refresh', key)}});
     }
     if (key) {
@@ -3187,6 +3492,10 @@ function renderM3FormPane(pane, opts = {}) {
   const hint = el('div', 'form-hint');
   hint.append(icon('lock'), el('span', '', savedPassword ? '登录信息与备注仅加密保存在这台电脑上。' : '账号密码只加密保存在这台电脑上。'));
   form.append(hint);
+  const alt = btn('登录不上？改用浏览器窗口登录', 'btn-quiet btn-sm login-alt', () => startLoginWindow(user.value, aliasInp.value.trim()));
+  alt.type = 'button';
+  alt.disabled = S.job.busy || !S.online;
+  form.append(alt);
   const actions = el('div', 'sheet-actions'), submit = el('button', 'btn btn-primary login-submit', '登录作业通');
   submit.type = 'submit';
   submit.disabled = S.job.busy || !S.online;
@@ -3239,10 +3548,12 @@ function closeButton(dialog) {
 }
 function siteList(sites, logged) {
   const box = el('div', 'kv');
+  const unreachable = S.auth?.unreachable || [];
   for (const [id, name] of Object.entries(SITES)) {
-    const ok = !!sites?.[id] || logged;
+    const down = !sites?.[id] && unreachable.includes(id);
+    const ok = !!sites?.[id] || (logged && !down);
     const dd = el('dd', 'site');
-    dd.append(el('span', 'dot ' + (ok ? 'ok' : 'bad')), el('span', '', ok ? '已登录' : '未登录'));
+    dd.append(el('span', 'dot ' + (ok ? 'ok' : down ? 'warn' : 'bad')), el('span', '', ok ? '已登录' : down ? '暂时无法访问' : '未登录'));
     box.append(el('dt', '', name), dd);
   }
   return box;
@@ -3345,13 +3656,13 @@ function renderLogin(opts = {}) {
     const hero = el('div', 'result-hero'), ic = el('div', 'result-icon fail');
     ic.append(icon('alert'));
     const t = el('div');
-    t.append(titled('login-title', '登录未完成'), el('p', 'sheet-text', '请检查账号密码和网络，然后重新输入。'));
+    t.append(titled('login-title', '登录未完成'), el('p', 'sheet-text', '可以重新输入再试，或改用浏览器窗口登录：直接在学习通官网页面上登录（支持扫码和验证码），助手会自动接收登录状态。'));
     hero.append(ic, t);
     body.append(hero);
     if (loginError) body.append(el('div', 'form-error', loginError));
     body.append(siteList(a.sites, false));
     const actions = el('div', 'sheet-actions');
-    actions.append(btn('关闭', '', () => closeSheet(dialog)), btn('重新输入', 'btn-primary', () => {
+    actions.append(btn('关闭', '', () => closeSheet(dialog)), btn('重新输入', '', () => {
       loginPhase = 'form';
       loginView = 'form';
       loginError = '';
@@ -3361,7 +3672,7 @@ function renderLogin(opts = {}) {
       const aliasEl = $('#login-alias');
       if (aliasEl && loginAliasDraft) aliasEl.value = loginAliasDraft;
       $('#login-password')?.focus({preventScroll: true});
-    }));
+    }), Object.assign(btn('在浏览器窗口中登录', 'btn-primary', () => startLoginWindow(account, loginAliasDraft)), {disabled: S.job.busy || !S.online}));
     body.append(actions);
     return;
   }
@@ -3474,8 +3785,27 @@ function playLoginA4Ending() {
     }, 240);
   }, 680);
 }
+async function startLoginWindow(username, alias) {
+  username = (username || '').trim();
+  if (!username) {
+    loginError = '请先填写账号，再在浏览器窗口中登录';
+    loginPhase = 'form';
+    loginView = 'form';
+    renderLogin({rebuildForm: true});
+    $('#login-account')?.focus({preventScroll: true});
+    return;
+  }
+  loginError = '';
+  const extra = {window: true, username, add_account: loginAddMode};
+  if (alias) { extra.alias = alias; loginAliasDraft = alias; }
+  if (await startAction('login', null, extra)) {
+    loginPhase = 'running';
+    renderLogin();
+  }
+}
 function loginDone(job) {
   const ok = !job.result?.error && S.auth?.state === 'logged_in';
+  if (ok && job.result?.warning) toast(job.message, 'warn');
   loginPhase = ok ? 'success' : 'failed';
   loginError = ok ? '' : job.message || '登录失败，请重试';
   if ($('#login-dialog').open) {
@@ -4413,7 +4743,7 @@ async function exitApp() {
 }
 
 /* ---------- Load & poll ---------- */
-const recordSig = r => JSON.stringify([r.course, r.title, r.deadline, r.status, r.group, r.questions?.length || 0]);
+const recordSig = r => JSON.stringify([r.course, r.title, r.deadline, r.status, r.group, r.questions?.length || 0, r.list_checked_at || '', r.content_last_read || '', Boolean(r.degradation_card), r.extracted_docs?.length || 0]);
 async function load({diff = false} = {}) {
   await flushAll().catch(() => {});
   const data = await api('/api/state');

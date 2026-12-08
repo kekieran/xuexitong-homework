@@ -75,13 +75,18 @@ def capabilities(record):
 def dashboard(records, now=None):
     now = now or datetime.now()
     end_today = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    keys = {name: [] for name in ('active', 'review', 'history', 'today', 'within_3_days', 'within_7_days', *PROGRESS_STATES)}
+    keys = {name: [] for name in ('active', 'review', 'history', 'today', 'within_3_days', 'within_7_days',
+                                 'overdue_open', 'not_started', *PROGRESS_STATES)}
     answered = total = 0
     for record in sorted(records, key=lambda r: r.get('deadline') or '9999'):
         key, group = record['key'], record['group']
         keys[group].append(key)
         if group != 'active':
             continue
+        if record.get('lifecycle_status') == 'overdue_open' or record.get('availability') == 'overdue_open':
+            keys['overdue_open'].append(key)
+        if record.get('lifecycle_status') == 'not_started' or record.get('status') == 'not_started':
+            keys['not_started'].append(key)
         progress = record['progress']
         keys[progress['state']].append(key)
         answered += progress['answered']
@@ -99,6 +104,10 @@ def dashboard(records, now=None):
         for days in (3, 7):
             if deadline <= now + timedelta(days=days):
                 keys[f'within_{days}_days'].append(key)
+    review_count = len(keys['review'])
+    total_records = len(records)
+    review_ratio = round(review_count / total_records, 4) if total_records else 0.0
     return {'version': 1, 'generated_at': iso_timestamp(now),
             'counts': {name: len(value) for name, value in keys.items()},
+            'review_count': review_count, 'review_ratio': review_ratio,
             'questions': {'answered': answered, 'total': total}, 'keys': keys}

@@ -72,9 +72,11 @@ def _supported(record):
 
 def _fresh_reason(patch):
     from homework_fill import _deadline_reason
-    if patch.get('status') != 'pending' or patch.get('content_complete') is not True or not patch.get('questions'):
+    details = patch.get('lab_report') or {}
+    is_redo = str(details.get('status_code') or '') == '5' or patch.get('lifecycle_status') == 'redo'
+    if (patch.get('status') != 'pending' and not is_redo) or patch.get('content_complete') is not True or not patch.get('questions'):
         return '当前作业状态或填写要求无法核实，请在原网页检查。'
-    if (patch.get('lab_report') or {}).get('attachments_verified') is False:
+    if details.get('attachments_verified') is False:
         return '当前作业附件状态尚未完整核实，请在原网页检查。'
     # A missing live deadline must not silently inherit an old cached date.
     return _deadline_reason(patch)

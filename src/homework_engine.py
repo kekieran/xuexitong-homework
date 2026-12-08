@@ -15,8 +15,10 @@ from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 from datetime import datetime, timedelta
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 from playwright.sync_api import sync_playwright
+import homework_courses as courses
+import homework_docs as docs
 import homework_dom as dom
 import homework_http as http_pool
 import homework_runtime as runtime
@@ -39,6 +41,7 @@ CONTENT_DIR = DATA_DIR / 'homework_content'
 NOTICE_URL = 'https://notice.chaoxing.com/pc/notice/myNotice'
 NOTICE_API_URL = 'https://notice.chaoxing.com/pc/notice/getNoticeList'
 COURSES_URL = 'https://mooc1-2.chaoxing.com/course/phone/courselistdata?courseFolderId=0&isFiled=0&query='
+_DEFAULT_COURSES_URL = COURSES_URL
 STATE_LOCK = threading.RLock()
 CONNECTED_BROWSER = None
 BACKGROUND_CONTEXTS = {}
@@ -57,15 +60,29 @@ def now_iso():
 def normalize(value):
     return re.sub(r'[《》<>（）()\[\]【】\s:：—_-]+', '', unicodedata.normalize('NFKC', value or '')).casefold()
 
+_SENSITIVE_QS_RE = re.compile(r'([?&](?:enc|token|password|passwd|pwd|cookie|sessionid|jsessionid|uname|username|account|phone|mobile)=)([^&#\s"\']+)', re.I)
+_SENSITIVE_HDR_RE = re.compile(r'((?:Cookie|Set-Cookie|Authorization)\s*:\s*)([^\r\n]+)', re.I)
+_SENSITIVE_KV_RE = re.compile(r'((?:password|passwd|pwd|cookie|uname|username|account|phone|mobile)\s*=\s*)([^\s,;]+)', re.I)
+
+
+def redact_sensitive(text):
+    value = str(text or '')
+    value = _SENSITIVE_QS_RE.sub(r'\1[REDACTED]', value)
+    value = _SENSITIVE_HDR_RE.sub(r'\1[REDACTED]', value)
+    value = _SENSITIVE_KV_RE.sub(r'\1[REDACTED]', value)
+    return value
+
+
 def safe_error(exc):
     # Playwright request exceptions can include authentication headers in Call log.
     line = str(exc).split('Call log:')[0].splitlines()
-    return re.sub(r'https?://\S+', '[请求地址]', line[0] if line else type(exc).__name__)[:180]
+    return redact_sensitive(re.sub(r'https?://\S+', '[请求地址]', line[0] if line else type(exc).__name__))[:180]
 
 def log(message):
+    cleaned = redact_sensitive(message)
     with LOG_FILE.open('a', encoding='utf-8') as f:
-        f.write(f'[{now_iso()}] {message}\n')
-    PROGRESS(message)
+        f.write(f'[{now_iso()}] {cleaned}\n')
+    PROGRESS(cleaned)
 
 def read_json(path, fallback):
     """读取 JSON 文件；文件不存在返回 fallback，损坏时抛出（委托 homework_shared）。"""
@@ -148,7 +165,7 @@ def standard_time(value, reference=None):
 
 def time_fields(text, reference=None):
     def pick(labels):
-        m = re.search(r'(?:' + labels + r')\s*[：:]\s*([^\r\n]+)', text)
+        m = re.search(r'(?<!补交)(?:' + labels + r')\s*[：:]\s*([^\r\n]+)', text)
         return standard_time(m.group(1), reference) if m else None
     start, end = pick('开始时间|发布时间'), pick('截止时间|结束时间|截止日期')
     date_pattern = r'(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?'
@@ -170,6 +187,8 @@ def load_state():
     """
     with STATE_LOCK:
         state = read_json(STATE_FILE, {'version': 2, 'assignments': {}})
+    if isinstance(state.get('course_meta'), dict):
+        state['course_meta'].pop('course_meta', None)
     for key, r in state.setdefault('assignments', {}).items():
         r['key'] = key
         r.setdefault('identities', dom.url_identity(r.get('work_url')))
@@ -229,8 +248,20 @@ def effective_record(item, overrides=None):
     return result
 
 
-def set_local_override(key, completed, deadline):
+VALID_RESOLUTIONS = frozenset(('confirm_active', 'mark_completed', 'dismiss_notice'))
+
+
+def set_local_override(key, completed=None, deadline=None, resolution=None):
     global _OVERRIDES_CACHE
+    if resolution is not None:
+        if resolution not in VALID_RESOLUTIONS:
+            raise ValueError('无效的核实处理方式')
+        if resolution == 'mark_completed':
+            completed = True
+        elif completed is None:
+            completed = False
+    elif completed is None:
+        completed = False
     if not isinstance(completed, bool):
         raise ValueError('完成状态格式不正确')
     if deadline is not None and (not isinstance(deadline, str) or not parse_datetime(deadline)):
@@ -240,8 +271,15 @@ def set_local_override(key, completed, deadline):
         if key not in load_state().get('assignments', {}):
             raise ValueError('找不到这份作业，请刷新列表')
         values = dict(local_overrides())
-        if completed or deadline:
-            values[key] = {'completed': completed, 'deadline': shared.iso_timestamp(parse_datetime(deadline), timespec='minutes') if deadline else None, 'updated_at': shared.iso_timestamp(timespec='microseconds')}
+        if completed or deadline or resolution:
+            entry = {
+                'completed': completed,
+                'deadline': shared.iso_timestamp(parse_datetime(deadline), timespec='minutes') if deadline else None,
+                'updated_at': shared.iso_timestamp(timespec='microseconds'),
+            }
+            if resolution:
+                entry['resolution'] = resolution
+            values[key] = entry
         else:
             values.pop(key, None)
         write_json(OVERRIDES_FILE, values)
@@ -249,14 +287,215 @@ def set_local_override(key, completed, deadline):
     return dict(values.get(key, {}))
 
 
+def infer_record_state(item, now=None):
+    """Cross-validate multiple signals to infer status when authoritative status is unknown.
+
+    Returns a dict of inferred fields (empty if no safe inference can be made).
+    """
+    if not isinstance(item, dict):
+        return {}
+    now = now or datetime.now()
+    status = item.get('status') or 'unknown'
+    deadline = parse_datetime(item.get('deadline'))
+    start = parse_datetime(item.get('start'))
+    lifecycle = item.get('lifecycle_status') or ''
+    if lifecycle in {'not_started', 'redo', 'overdue_open', 'closed_unsubmitted', 'submitted'}:
+        return {}
+    if start and now < start and status in {'pending', 'not_started', 'unknown'}:
+        return {
+            'status': 'not_started',
+            'lifecycle_status': 'not_started',
+            'availability': 'not_started',
+            'status_source': 'inferred',
+            'inferred_basis': '开始时间尚未到达',
+            'status_label': f'未开始 · {start.month:02d}月{start.day:02d}日 {start:%H:%M} 开放',
+        }
+    if status in {'pending', 'submitted', 'not_started'}:
+        return {}
+    # 禁入项 3：读取失败 / 超时 / 登录失效不进 review，依据已有信号推断
+    if item.get('content_error'):
+        if deadline and deadline <= now:
+            return {
+                'status_source': 'inferred',
+                'inferred_basis': '已过截止时间（读取失败待重试）',
+                'lifecycle_status': 'inferred',
+                'status_label': '推断（依据：已过截止时间，读取失败待重试）',
+                '_inferred_group': 'history',
+            }
+        if deadline and deadline > now:
+            return {
+                'status': 'pending',
+                'status_source': 'inferred',
+                'inferred_basis': '距截止时间未到（读取失败待重试）',
+                'lifecycle_status': 'inferred',
+                'status_label': '推断（依据：距截止时间未到，读取失败待重试）',
+                '_inferred_group': 'active',
+            }
+        if item.get('deadline_kind') == 'none':
+            return {
+                'status': 'pending',
+                'status_source': 'inferred',
+                'inferred_basis': '平台无截止时间（读取失败待重试）',
+                'lifecycle_status': 'inferred',
+                'status_label': '推断（依据：平台无截止时间，读取失败待重试）',
+                '_inferred_group': 'active',
+            }
+        notice_dt = parse_datetime(item.get('notice_sent'))
+        if notice_dt and (now - notice_dt) > timedelta(days=14):
+            return {
+                'status_source': 'inferred',
+                'inferred_basis': '通知已超14天且读取失败',
+                'lifecycle_status': 'inferred',
+                'status_label': '推断（依据：通知已超14天且读取失败）',
+                '_inferred_group': 'history',
+            }
+    # 多路径交叉验证推断
+    urls = [str(item.get(k) or '').lower() for k in ('work_url', 'answer_url', 'entry_url')]
+    if any('/selectworkquestionyipiyue' in u or '/preview' in u or '/view' in u for u in urls):
+        return {
+            'status': 'submitted',
+            'status_source': 'inferred',
+            'inferred_basis': '仅含只读查看/批阅链接',
+            'lifecycle_status': 'inferred',
+            'status_label': '推断（依据：仅含只读查看/批阅链接）',
+            '_inferred_group': 'history',
+        }
+    if any('/dohomework' in u or '/dowork' in u for u in urls):
+        if deadline and deadline <= now:
+            return {
+                'status_source': 'inferred',
+                'inferred_basis': '已过截止时间',
+                'lifecycle_status': 'inferred',
+                'status_label': '推断（依据：已过截止时间）',
+                '_inferred_group': 'history',
+            }
+        return {
+            'status': 'pending',
+            'status_source': 'inferred',
+            'inferred_basis': '存在可作答入口链接',
+            'lifecycle_status': 'inferred',
+            'status_label': '推断（依据：存在可作答入口链接）',
+            '_inferred_group': 'active',
+        }
+    if deadline and deadline > now:
+        return {
+            'status': 'pending',
+            'status_source': 'inferred',
+            'inferred_basis': '截止时间尚未到来',
+            'lifecycle_status': 'inferred',
+            'status_label': '推断（依据：截止时间尚未到来）',
+            '_inferred_group': 'active',
+        }
+    if deadline and deadline <= now:
+        return {
+            'status_source': 'inferred',
+            'inferred_basis': '截止时间已过',
+            'lifecycle_status': 'inferred',
+            'status_label': '推断（依据：截止时间已过）',
+            '_inferred_group': 'history',
+        }
+    if item.get('deadline_kind') == 'none':
+        return {
+            'status': 'pending',
+            'status_source': 'inferred',
+            'inferred_basis': '已核实无截止常规作业',
+            'lifecycle_status': 'inferred',
+            'status_label': '推断（依据：已核实无截止常规作业）',
+            '_inferred_group': 'active',
+        }
+    return {}
+
+
+def review_diagnostics(item, now=None):
+    """Evaluate strict review entry conditions (section 5) and four forbidden categories.
+
+    Returns None if the item does NOT belong in review; otherwise returns
+    {'reason': ..., 'prompt': ...}.
+    """
+    eff = effective_record(item)
+    local = eff.get('local_settings') or {}
+    if local.get('completed') or local.get('resolution') in VALID_RESOLUTIONS:
+        return None
+    now = now or datetime.now()
+    deadline = parse_datetime(eff.get('deadline'))
+    start = parse_datetime(eff.get('start'))
+    lifecycle = eff.get('lifecycle_status') or ''
+    status = eff.get('status') or 'unknown'
+    # 四类禁入项
+    if lifecycle == 'not_started' or status == 'not_started' or (start and now < start):
+        return None
+    if eff.get('deadline_kind') == 'none' and status in {'pending', 'unknown'}:
+        return None
+    if eff.get('content_error') and not eff.get('status_conflict'):
+        return None
+    if status == 'submitted' or eff.get('availability') in {'closed', 'overdue_open'} or lifecycle in {'redo', 'overdue_open', 'closed_unsubmitted'}:
+        return None
+    if deadline and deadline <= now and not eff.get('status_conflict') and not eff.get('review_required'):
+        return None
+    if status == 'pending' and deadline and deadline > now and not eff.get('status_conflict') and not eff.get('review_required'):
+        return None
+
+    # 三大准入条件
+    if eff.get('status_conflict'):
+        return {
+            'reason': 'conflict',
+            'prompt': '不同页面返回的提交状态不一致，请确认是否仍需完成或已提交。',
+        }
+    if eff.get('review_required'):
+        return {
+            'reason': 'manual_check',
+            'prompt': str(eff.get('review_prompt') or '平台状态存在异常，请核对后选择处理方式。'),
+        }
+    if status == 'unknown' and not deadline and eff.get('deadline_kind') != 'none':
+        inferred = infer_record_state(eff, now=now)
+        if inferred:
+            return None
+        return {
+            'reason': 'ambiguous_notice',
+            'prompt': '仅收到通知且无截止时间与作答入口，请确认是否仍需完成。',
+        }
+    if status == 'pending' and not deadline and eff.get('deadline_kind') != 'none':
+        return {
+            'reason': 'deadline',
+            'prompt': '平台未提供截止时间，请设置截止时间或确认处理方式。',
+        }
+    return None
+
+
 def record_group(item):
     item = effective_record(item)
+    local = item['local_settings']
+    if local.get('completed') or local.get('resolution') in {'mark_completed', 'dismiss_notice'}:
+        return 'history'
+    if item.get('status') == 'submitted' or item.get('availability') == 'closed' or item.get('lifecycle_status') == 'closed_unsubmitted':
+        return 'history'
+    if item.get('lifecycle_status') == 'redo':
+        return 'active'
+    if item.get('lifecycle_status') == 'overdue_open' or item.get('availability') == 'overdue_open':
+        return 'active'
+    if item.get('lifecycle_status') == 'not_started' or item.get('status') == 'not_started':
+        return 'active'
+    if local.get('resolution') == 'confirm_active':
+        return 'active'
+    if (item.get('status_conflict') or item.get('review_required')) and review_diagnostics(item) is not None:
+        return 'review'
+    now = datetime.now()
+    start = parse_datetime(item.get('start'))
+    if start and now < start and item.get('status') in {'pending', 'not_started', 'unknown'}:
+        return 'active'
     deadline = parse_datetime(item.get('deadline'))
-    if item['local_settings'].get('completed') or item.get('status') == 'submitted' or item.get('availability') == 'closed' or (deadline and deadline <= datetime.now()):
+    if deadline and deadline <= now:
         return 'history'
     if item.get('status') == 'pending' and (deadline or item.get('deadline_kind') == 'none'):
         return 'active'
-    return 'review'
+    if item.get('lifecycle_status') == 'ongoing' and ((deadline and deadline > now) or item.get('deadline_kind') == 'none'):
+        return 'active'
+    inferred = infer_record_state(item, now=now)
+    if inferred.get('_inferred_group'):
+        return inferred['_inferred_group']
+    if review_diagnostics(item, now=now) is not None:
+        return 'review'
+    return 'active' if (deadline and deadline > now) or item.get('deadline_kind') == 'none' else 'history'
 
 def active_pending(state):
     return sorted([effective_record(a) for a in state.get('assignments', {}).values() if record_group(a) == 'active'], key=lambda a: a.get('deadline') or '9999')
@@ -322,14 +561,17 @@ def merge_record(records, candidate):
             accept_deadline = False
     if accept_deadline and record.get('deadline') and candidate_deadline != record['deadline']:
         record['metadata_needs_check'] = True
+        record.pop('overdue_probe_deadline', None)
         if (parse_datetime(candidate_deadline) or datetime.min) > datetime.now():
             record.pop('availability', None)
+            if record.get('lifecycle_status') in {'closed_unsubmitted', 'overdue_open'}:
+                record['lifecycle_status'] = 'ongoing'
     for field in ('identities', 'source_notice_ids'):
         record[field] = sorted(set(record.get(field) or []) | set(candidate.get(field) or []))
     for field, value in candidate.items():
         if field in {'identities', 'source_notice_ids', 'key', 'first_seen'} or value is None or value == '' or value == []:
             continue
-        if field == 'status' and value == 'unknown' and record.get('status') in {'pending', 'submitted'}:
+        if field == 'status' and value == 'unknown' and record.get('status') in {'pending', 'submitted', 'not_started'}:
             continue
         if field in {'deadline', 'deadline_source'} and not accept_deadline:
             continue
@@ -337,9 +579,11 @@ def merge_record(records, candidate):
                 and ((candidate.get('deadline_source') == 'notice' and not accept_deadline)
                      or (value == 'unknown' and record.get(field) in {'known', 'none'}))):
             continue
+        if field == 'course' and not courses.is_valid_course_name(value) and courses.is_valid_course_name(record.get('course')):
+            continue
         if field in {'entry_url', 'notice_sent'} and stale_notice and record.get(field):
             continue
-        if field == 'start' and record.get('start'):
+        if field == 'start' and stale_notice and record.get('start'):
             continue
         if field == 'lab_report':
             record[field] = dict(record.get(field) or {}, **{k: v for k, v in value.items() if v not in (None, '')})
@@ -349,8 +593,78 @@ def merge_record(records, candidate):
         record['deadline_kind'] = 'known'
     if accept_deadline and incoming_notice:
         record['deadline_notice_time'] = candidate.get('notice_sent')
+    if candidate.get('list_checked_at') or candidate.get('status_checked_at'):
+        record['list_checked_at'] = candidate.get('list_checked_at') or candidate.get('status_checked_at')
     record['last_seen'] = now_iso()
+    update_field_sources(record)
     return record
+
+
+def update_field_sources(record):
+    """Maintain per-field provenance (course/title/deadline/status/content)."""
+    if not isinstance(record, dict):
+        return {}
+    sources = dict(record.get('field_sources') or {})
+    now = now_iso()
+
+    def _entry(source, state, updated_at=''):
+        return {'source': source, 'state': state, 'updated_at': updated_at or now}
+
+    course_val = str(record.get('course') or '').strip()
+    sources['course'] = _entry(
+        'course_catalog' if courses.is_valid_course_name(course_val) else 'unknown',
+        'verified' if courses.is_valid_course_name(course_val) else 'missing',
+        record.get('list_checked_at') or record.get('last_seen') or now,
+    )
+    title_val = str(record.get('title') or '').strip()
+    sources['title'] = _entry(
+        record.get('source_kind') or 'platform',
+        'verified' if title_val else 'missing',
+        record.get('list_checked_at') or record.get('last_seen') or now,
+    )
+    dl_kind = record.get('deadline_kind')
+    dl_src = record.get('deadline_source') or ('detail' if record.get('deadline') else 'unknown')
+    dl_state = 'verified' if (record.get('deadline') or dl_kind == 'none') else 'missing'
+    sources['deadline'] = _entry(dl_src, dl_state, record.get('metadata_checked_at') or record.get('list_checked_at') or now)
+
+    st_val = record.get('status') or 'unknown'
+    sources['status'] = _entry(
+        'local_override' if record.get('status_source') == 'local' else ('inferred' if record.get('status_source') == 'inferred' else 'platform_list'),
+        'verified' if st_val in {'pending', 'submitted', 'not_started'} else ('inferred' if record.get('status_source') == 'inferred' else 'missing'),
+        record.get('list_checked_at') or record.get('status_checked_at') or now,
+    )
+    has_content = bool(record.get('questions') or record.get('instructions_text') or record.get('extracted_docs'))
+    content_state = 'verified' if (has_content and record.get('content_complete') is not False) else ('partial' if has_content else 'missing')
+    sources['content'] = _entry(
+        'lab_api' if record.get('source_kind') == lab.SOURCE_KIND else ('l4_render' if record.get('l4_rendered') else 'http_dom'),
+        content_state,
+        record.get('content_last_read') or now,
+    )
+    record['field_sources'] = sources
+    return sources
+
+
+def summarize_field_completeness(assignments):
+    """Aggregate field completeness rates across active/review assignments for last_stats."""
+    fields_list = ('course', 'title', 'deadline', 'status', 'content')
+    counts = {f: {'verified': 0, 'total': 0} for f in fields_list}
+    for rec in (assignments or {}).values():
+        if not isinstance(rec, dict) or record_group(rec) == 'history':
+            continue
+        fs = rec.get('field_sources') or update_field_sources(rec)
+        for f in fields_list:
+            counts[f]['total'] += 1
+            if (fs.get(f) or {}).get('state') in {'verified', 'partial'}:
+                counts[f]['verified'] += 1
+    rates = {}
+    total_v = 0
+    total_n = 0
+    for f, c in counts.items():
+        total_v += c['verified']
+        total_n += c['total']
+        rates[f] = round(c['verified'] / c['total'], 3) if c['total'] else 1.0
+    rates['overall'] = round(total_v / total_n, 3) if total_n else 1.0
+    return rates
 
 
 def merge_draft_answers(base, incoming, *, incoming_wins=False):
@@ -495,8 +809,15 @@ def request(context, url, **kwargs):
             if response.status >= 400:
                 status = response.status
                 lab.dispose_response(response)
+                if status in (429, 503):
+                    raise http_pool.RateLimitedError(f'请求过于频繁（HTTP {status}）')
                 raise RuntimeError(f'服务器返回 HTTP {status}')
             return response
+        except (http_pool.RateLimitedError, http_pool.ChallengeRequiredError):
+            lab.dispose_response(response)
+            if attempt:
+                raise
+            time.sleep(0.5)
         except Exception as exc:
             lab.dispose_response(response)
             if attempt:
@@ -511,11 +832,19 @@ def fetch_html(context, url):
         markup, final = response.text(), response.url
     finally:
         lab.dispose_response(response)
+    risk = http_pool.classify_risk_response(200, markup, final)
+    if risk == 'rate_limited':
+        raise http_pool.RateLimitedError('请求过于频繁，请稍后再试')
+    if risk == 'challenge':
+        raise http_pool.ChallengeRequiredError('触发安全滑块或验证码校验，请打开验证窗口完成验证')
     if dom.is_login(markup, final):
         raise RuntimeError('LOGIN_REQUIRED:' + (urlsplit(url).hostname or ''))
     if not markup.strip():
         raise RuntimeError('服务器返回空页面')
     return markup, final
+
+
+_DEFAULT_FETCH_HTML = fetch_html
 
 def parse_notice_attachment(raw):
     """Return the work entry URL carried by a notice attachment, if present."""
@@ -699,10 +1028,31 @@ def collect_notices(context, state, stats, *, _sink=None):
             def field(label):
                 m = re.search(re.escape(label) + r'\s*[：:]\s*([^\r\n]+)', content)
                 return m.group(1).strip() if m else ''
-            course, title = field('课程名称'), field('作业名称')
-            if not course or not title:
+            is_exam_notice = (str(n.get('examOrWork') or '').lower() == 'exam'
+                              or str(n.get('type') or '').lower() == 'exam'
+                              or bool(field('考试名称')))
+            course = field('课程名称')
+            title = field('考试名称') if is_exam_notice else field('作业名称')
+            if not title and is_exam_notice:
+                title = str(n.get('title') or '').strip()
+            if not title:
                 continue
             url = parse_notice_attachment(n.get('attachment'))
+            notice_class_ids = n.get('noticeMoocClassIds')
+            if not courses.is_valid_course_name(course):
+                if not url and not notice_class_ids:
+                    continue
+                c_id_n, cl_id_n = dom.course_class_pair(url) if url else ('', '')
+                course = courses.resolve_course_name(
+                    api_name=course,
+                    course_id=c_id_n,
+                    clazz_id=cl_id_n,
+                    notice_mooc_class_ids=notice_class_ids,
+                    catalog=(state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else None,
+                    course_meta=course_meta,
+                    assignments=state.get('assignments'),
+                    log_fn=log,
+                )
             if url:
                 if school.note_notice_url(url, context):
                     school_discovered = True
@@ -711,7 +1061,11 @@ def collect_notices(context, state, stats, *, _sink=None):
                     'deadline_source': 'notice' if deadline else None,
                     'notice_sent': standard_time(n.get('sendTime')), 'entry_url': url,
                     'identities': dom.url_identity(url),
-                    'source_notice_ids': [str(n['idCode'])] if n.get('idCode') else [], 'status': 'unknown'}
+                    'source_notice_ids': [str(n['idCode'])] if n.get('idCode') else [], 'status': 'unknown',
+                    'list_checked_at': now_iso()}
+            if is_exam_notice:
+                item['source_kind'] = 'exam'
+                item['readonly'] = True
             existing = match_record(state['assignments'], item)
             if not existing and is_stale_old_row(item):
                 continue
@@ -721,6 +1075,8 @@ def collect_notices(context, state, stats, *, _sink=None):
                 if isinstance(cm, dict):
                     cm['dormant'] = False
                     cm['empty_streak'] = 0
+                if isinstance(state.get('course_catalog'), dict) and not courses.catalog_has_course(state, c_id, cl_id):
+                    state['course_catalog'].pop('fetched_at', None)
             if _sink is not None:
                 _sink.append(('work', item))
             else:
@@ -841,23 +1197,68 @@ def _collect_lab_targets_flat(context, state, records_view, work_items, *, _sink
     return results
 
 
+LAB_SCHOOL_UNREACHABLE = '学校站点当前无法访问，实验报告暂不更新'
+
+
+def _school_site_unreachable():
+    try:
+        import homework_auth
+        return homework_auth.is_unreachable('school')
+    except Exception:
+        return False
+
+
+def _is_school_origin(origin):
+    host = (urlsplit(str(origin or '')).hostname or '').lower()
+    return bool(host) and (school.is_school_host(host) or host.endswith('.istudy.szpu.edu.cn'))
+
+
 def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _sink=None):
     """Use the ordinary assignment store; only eligible reports get details."""
     from homework_lab_auth import ensure_session
-    from homework_lab_courses import discover_courses
+    import homework_lab_courses as lab_courses
     targets = {}
     records_view = _snapshot if _snapshot is not None else state['assignments']
 
     def add(target):
         origin, fid = lab.trusted_origin(target.get('origin')), str(target.get('fid') or '')
         if origin and fid:
-            targets[(origin, fid, str(target.get('course_id') or '0'))] = dict(target, origin=origin, fid=fid)
+            key = (origin, fid, str(target.get('course_id') or '0'))
+            prev = targets.get(key)
+            merged = dict(prev or {})
+            for k, v in target.items():
+                if k == 'course':
+                    if courses.is_valid_course_name(v):
+                        merged['course'] = v
+                elif v not in (None, ''):
+                    merged[k] = v
+            merged['origin'] = origin
+            merged['fid'] = fid
+            targets[key] = merged
 
     if not only:
-        discovered, warnings = discover_courses(context)
-        stats['warnings'].extend(warnings)
-        for target in discovered:
-            add(target)
+        if lab_courses.discover_courses is getattr(lab_courses, '_DEFAULT_DISCOVER_COURSES', lab_courses.discover_courses):
+            try:
+                catalog_items, cat_warnings = courses.get_course_catalog(context, state)
+                stats['warnings'].extend(cat_warnings)
+                s_origin = school.school_origin('')
+                s_host = urlsplit(s_origin).hostname if s_origin else ''
+                for item in catalog_items:
+                    if s_host and item.get('host') == s_host:
+                        add({
+                            'origin': item.get('origin') or s_origin,
+                            'fid': item.get('fid') or school.school_fid(lab.DEFAULT_FID),
+                            'course_id': item.get('course_id'),
+                            'course': item.get('course_name') or '',
+                            'title': item.get('course_name') or '',
+                        })
+            except Exception as exc:
+                stats['warnings'].append(safe_error(exc))
+        else:
+            discovered, warnings = lab_courses.discover_courses(context)
+            stats['warnings'].extend(warnings)
+            for target in discovered:
+                add(target)
         active_origin = school.school_origin(lab.DEFAULT_ORIGIN)
         active_fid = school.school_fid(lab.DEFAULT_FID)
         if active_origin and active_fid:
@@ -866,7 +1267,10 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
         if only and key != only:
             continue
         if record.get('source_kind') == lab.SOURCE_KIND:
-            add(record.get('lab_report') or {})
+            lab_info = dict(record.get('lab_report') or {})
+            if courses.is_valid_course_name(record.get('course')):
+                lab_info['course'] = record['course']
+            add(lab_info)
         elif not only:
             for field in ('entry_url', 'work_url', 'list_url', 'answer_url'):
                 raw = record.get(field) or ''
@@ -877,6 +1281,14 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
                          'course_id': course_id, 'course': record.get('course', '')})
 
     session_keys = list(dict.fromkeys((t['origin'], t['fid']) for t in targets.values()))
+    if _school_site_unreachable():
+        # Every school-hosted report signs in through the school site; while it
+        # is unreachable, keep the last known reports instead of failing each.
+        down = {sk for sk in session_keys if _is_school_origin(sk[0])}
+        if down:
+            session_keys = [sk for sk in session_keys if sk not in down]
+            targets = {k: t for k, t in targets.items() if (t['origin'], t['fid']) not in down}
+            stats['warnings'].append(LAB_SCHOOL_UNREACHABLE)
     sessions = {}
     if http_pool.supports_concurrency(context) and len(session_keys) > 1:
         def _resolve_session(sk):
@@ -931,8 +1343,17 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
         stats['course_lists'] += 1
         stats['warnings'].extend(warnings)
         for candidate in candidates:
-            if not candidate.get('course'):
-                candidate['course'] = target.get('course') or target.get('title') or '未命名课程'
+            if not courses.is_valid_course_name(candidate.get('course')):
+                info = candidate.get('lab_report') or {}
+                candidate['course'] = courses.resolve_course_name(
+                    api_name=target.get('course') or target.get('title') or '',
+                    course_id=str(info.get('course_id') or target.get('course_id') or ''),
+                    report_id=str(info.get('report_id') or ''),
+                    catalog=(state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else None,
+                    course_meta=state.get('course_meta'),
+                    assignments=records_view,
+                    log_fn=log,
+                )
             if _sink is not None:
                 _sink.append(('lab_row', candidate))
             else:
@@ -957,7 +1378,9 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
 
     for target, reason in pre_errors:
         reason = '该课程的平台需要重新登录' if 'LOGIN_REQUIRED' in reason else reason
-        stats['warnings'].append(reason)
+        # One sign-in serves all of that school's courses: report it once.
+        if reason not in stats['warnings']:
+            stats['warnings'].append(reason)
         if _sink is not None:
             _sink.append(('lab_err', (target, reason)))
         else:
@@ -987,42 +1410,23 @@ def _known_targets_for_only(records_view, only):
     return targets
 
 
+def _extract_total_pages(markup: str) -> int:
+    m = re.search(r'<input[^>]+(?:id|name)=["\']totalPage["\'][^>]+value=["\'](\d+)["\']', markup, re.I)
+    if not m:
+        m = re.search(r'<input[^>]+value=["\'](\d+)["\'][^>]+(?:id|name)=["\']totalPage["\']', markup, re.I)
+    if not m:
+        m = re.search(r'\btotalPage\s*[:=]\s*(\d+)\b', markup)
+    if not m:
+        return 1
+    try:
+        return max(1, min(20, int(m.group(1))))
+    except ValueError:
+        return 1
+
+
 def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _sink=None, _meta_out=None):
     """Read course task lists; `only` restricts it to one (courseId, classId)."""
     records_view = _snapshot if _snapshot is not None else state['assignments']
-    known_only = _known_targets_for_only(records_view, only) if only is not None else {}
-    if known_only:
-        targets = known_only
-    else:
-        try:
-            markup, _ = fetch_html(context, COURSES_URL)
-            courses = dom.parse(markup).all('li', attr='courseid')
-        except Exception:
-            # A one-course refresh may target a school-hosted course; that write
-            # must not depend on the separate chaoxing course list.
-            if only is None:
-                raise
-            courses = []
-        if not courses and only is None:
-            raise RuntimeError('课程列表结构无法识别，请检查登录状态')
-        targets = {}
-        for course in courses:
-            cid, clazz = course.attrs.get('courseid'), course.attrs.get('clazzid')
-            if cid and clazz:
-                targets[('mooc1.chaoxing.com', cid, clazz)] = dom.clean_text(course.first('dt') or course)
-        # School-hosted courses have a separate login and are absent from the main list.
-        # Every stored link is inspected: a record's entry may be a notice URL while
-        # its work page is the school host, and only the latter carries the ids.
-        for r in records_view.values():
-            if record_group(r) == 'history':
-                continue
-            for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
-                raw = r.get(name) or ''
-                u = urlsplit(raw)
-                course, clazz = dom.course_class_pair(raw)
-                if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
-                    targets[(u.hostname, course, clazz)] = r.get('course', '')
-
     now = datetime.now()
     draft_keys = _nonempty_draft_keys()
     overrides = local_overrides()
@@ -1040,6 +1444,68 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
             if dt and (ck not in existing_latest_by_course or dt > existing_latest_by_course[ck]):
                 existing_latest_by_course[ck] = dt
 
+    known_only = _known_targets_for_only(records_view, only) if only is not None else {}
+    catalog_courses: list[dict] = []
+    if known_only:
+        targets = known_only
+    elif fetch_html is _DEFAULT_FETCH_HTML and COURSES_URL == _DEFAULT_COURSES_URL and only is None:
+        catalog_courses, cat_warnings = courses.get_course_catalog(context, state)
+        stats['warnings'].extend(cat_warnings)
+        term_start, current_label = courses.calibrate_term_start(catalog_courses, now=now)
+        targets = {}
+        for item in catalog_courses:
+            host = item.get('host') or ''
+            cid = item.get('course_id') or ''
+            clazz = item.get('clazz_id') or ''
+            if not host or not cid or not clazz:
+                continue
+            ck = f'{cid}:{clazz}'
+            has_task = ck in protected_course_keys
+            if not courses.is_current_semester_course(
+                item, term_start=term_start, now=now, current_label=current_label, has_current_task=has_task
+            ):
+                continue
+            targets[(host, cid, clazz)] = item.get('course_name') or ''
+        # Preserve any active/protected school or chaoxing course not yet in catalog.
+        for r in records_view.values():
+            if record_group(r) == 'history':
+                continue
+            for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
+                raw = r.get(name) or ''
+                u = urlsplit(raw)
+                course, clazz = dom.course_class_pair(raw)
+                if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
+                    targets.setdefault((u.hostname, course, clazz), r.get('course', ''))
+        if not targets and not catalog_courses:
+            raise RuntimeError('课程列表结构无法识别，请检查登录状态')
+    else:
+        try:
+            markup, _ = fetch_html(context, COURSES_URL)
+            course_nodes = dom.parse(markup).all('li', attr='courseid')
+        except Exception:
+            # A one-course refresh may target a school-hosted course; that write
+            # must not depend on the separate chaoxing course list.
+            if only is None:
+                raise
+            course_nodes = []
+        if not course_nodes and only is None:
+            raise RuntimeError('课程列表结构无法识别，请检查登录状态')
+        targets = {}
+        for course in course_nodes:
+            cid, clazz = course.attrs.get('courseid'), course.attrs.get('clazzid')
+            if cid and clazz:
+                targets[('mooc1.chaoxing.com', cid, clazz)] = dom.clean_text(course.first('dt') or course)
+        for r in records_view.values():
+            if record_group(r) == 'history':
+                continue
+            for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
+                raw = r.get(name) or ''
+                u = urlsplit(raw)
+                course, clazz = dom.course_class_pair(raw)
+                if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
+                    targets[(u.hostname, course, clazz)] = r.get('course', '')
+
+    lookback_cutoff = now - timedelta(days=ACTIVE_LOOKBACK_DAYS)
     course_meta = state.setdefault('course_meta', {})
     course_items = []
     for (host, cid, clazz), name in targets.items():
@@ -1047,29 +1513,61 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
             continue
         ck = f'{cid}:{clazz}'
         meta = course_meta.get(ck) if isinstance(course_meta.get(ck), dict) else {}
-        if only is None and meta.get('dormant') and ck not in protected_course_keys:
+        meta_latest = parse_datetime(meta.get('latest_activity_at'))
+        if only is None and meta.get('dormant') and ck not in protected_course_keys and meta_latest and meta_latest < lookback_cutoff:
             if _meta_out is not None:
                 _meta_out.setdefault('skipped_dormant', set()).add((cid, clazz))
             continue
-        course_items.append(((host, cid, clazz), name))
+        resolved_name = name if courses.is_valid_course_name(name) else courses.resolve_course_name(
+            api_name=name,
+            course_id=cid,
+            clazz_id=clazz,
+            catalog=catalog_courses or ((state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else None),
+            course_meta=course_meta,
+            assignments=records_view,
+            log_fn=log,
+        )
+        course_items.append(((host, cid, clazz), resolved_name))
     total = len(course_items)
+
+    def _parse_task_rows(page_markup: str, base_url: str, course_name: str, seen_urls: set[str]) -> list[dict]:
+        parsed_rows = []
+        for n in dom.parse(page_markup).all('li', attr='data'):
+            url = html.unescape(urljoin(base_url, n.attrs['data']))
+            if 'type=work' not in url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            title = dom.clean_text(n.first('p') or n)
+            status = dom.explicit_status('\n'.join(dom.clean_text(s) for s in n.all('span')))
+            candidate = {'course': course_name, 'title': title, 'status': status, 'list_url': url,
+                         'identities': dom.url_identity(url), 'status_checked_at': now_iso(),
+                         'list_checked_at': now_iso()}
+            start, deadline = time_fields(dom.clean_text(n))
+            candidate.update(start=start, deadline=deadline)
+            if status == 'not_started':
+                candidate['lifecycle_status'] = 'not_started'
+                candidate['availability'] = 'not_started'
+                start_dt = parse_datetime(start)
+                candidate['status_label'] = f'未开始 · {start_dt.month:02d}月{start_dt.day:02d}日 {start_dt:%H:%M} 开放' if start_dt else '未开始'
+            parsed_rows.append(candidate)
+        return parsed_rows
 
     def _fetch_course(item):
         (host, cid, clazz), name = item
         try:
-            markup, base = fetch_html(context, f'https://{host}/work/task-list?courseId={cid}&classId={clazz}&vx=1')
-            rows = []
-            for n in dom.parse(markup).all('li', attr='data'):
-                url = html.unescape(urljoin(base, n.attrs['data']))
-                if 'type=work' not in url:
-                    continue
-                title = dom.clean_text(n.first('p') or n)
-                status = dom.explicit_status('\n'.join(dom.clean_text(s) for s in n.all('span')))
-                candidate = {'course': name, 'title': title, 'status': status, 'list_url': url,
-                             'identities': dom.url_identity(url), 'status_checked_at': now_iso()}
-                start, deadline = time_fields(dom.clean_text(n))
-                candidate.update(start=start, deadline=deadline)
-                rows.append(candidate)
+            first_url = f'https://{host}/work/task-list?courseId={cid}&classId={clazz}&vx=1'
+            markup, base = fetch_html(context, first_url)
+            seen_urls: set[str] = set()
+            rows = _parse_task_rows(markup, base, name, seen_urls)
+            total_pages = _extract_total_pages(markup)
+            for page_num in range(2, total_pages + 1):
+                http_pool.sleep_jitter(0.02, 0.08)
+                page_url = f'{first_url}&pageNum={page_num}'
+                page_markup, page_base = fetch_html(context, page_url)
+                page_rows = _parse_task_rows(page_markup, page_base, name, seen_urls)
+                if not page_rows:
+                    break
+                rows.extend(page_rows)
             return (host, cid, clazz), name, rows, None
         except Exception as exc:
             return (host, cid, clazz), name, None, f'{name}：{safe_error(exc)}'
@@ -1096,7 +1594,6 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
                 PROGRESS(f'正在核对课程（{idx + 1}/{total}）：{name}')
             ordered_results[idx] = _fetch_course(item)
 
-    lookback_cutoff = now - timedelta(days=ACTIVE_LOOKBACK_DAYS)
     meta_target = _meta_out.setdefault('course_meta', {}) if _meta_out is not None else course_meta
     for (_host, cid, clazz), _name, rows, warn in ordered_results:
         if warn:
@@ -1112,20 +1609,12 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
             for row in rows
         )
         is_protected = ck in protected_course_keys or has_active_row
-        if rows:
-            empty_streak = 0
-            dormant = bool(not is_protected and latest_dt and latest_dt < lookback_cutoff)
-        else:
-            empty_streak = 0 if is_protected else int(prev_meta.get('empty_streak') or 0) + 1
-            dormant = bool(not is_protected and ((latest_dt and latest_dt < lookback_cutoff) or empty_streak >= 2))
-        if only is not None:
-            dormant = False
-            empty_streak = 0
+        dormant = bool(only is None and not is_protected and latest_dt and latest_dt < lookback_cutoff)
         meta_target[ck] = {
             'name': _name or prev_meta.get('name') or '',
             'latest_activity_at': shared.iso_timestamp(latest_dt) if latest_dt else prev_meta.get('latest_activity_at', ''),
             'last_checked_at': now_iso(),
-            'empty_streak': empty_streak,
+            'empty_streak': 0,
             'dormant': dormant,
         }
         for candidate in rows:
@@ -1136,6 +1625,223 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
                 _sink.append(candidate)
             else:
                 merge_record(state['assignments'], candidate)
+
+
+_ACTIVITY_NOISE_RE = re.compile(r'签到|选人|摇一摇|抢答|点名|评分')
+
+
+def _active_course_targets_for_extras(state, records_view, only=None):
+    """Return current-semester (host, cid, clazz, course_name) targets without scanning old dormant courses."""
+    targets = {}
+    now = datetime.now()
+    catalog_courses = (state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else []
+    term_start, current_label = courses.calibrate_term_start(catalog_courses, now=now) if catalog_courses else (None, '')
+    for item in catalog_courses or []:
+        host = item.get('host') or ''
+        cid = item.get('course_id') or ''
+        clazz = item.get('clazz_id') or ''
+        if not host or not cid or not clazz:
+            continue
+        if only and (cid, clazz) != only:
+            continue
+        if not courses.is_current_semester_course(item, term_start=term_start, now=now, current_label=current_label, has_current_task=False):
+            continue
+        targets[(host, cid, clazz)] = item.get('course_name') or ''
+    for r in (records_view or {}).values():
+        if record_group(r) == 'history':
+            continue
+        for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
+            raw = r.get(name) or ''
+            u = urlsplit(raw)
+            cid, clazz = dom.course_class_pair(raw)
+            if u.hostname and cid and clazz:
+                if only and (cid, clazz) != only:
+                    continue
+                targets.setdefault((u.hostname, cid, clazz), r.get('course') or '')
+    return targets
+
+
+def collect_exams(context, state, stats, *, only=None, _snapshot=None, _sink=None):
+    """Read-only scan of current-semester /mooc-ans/exam/phone/task-list (never submits)."""
+    records_view = _snapshot if _snapshot is not None else state['assignments']
+    targets = _active_course_targets_for_extras(state, records_view, only=only)
+    if not targets:
+        return
+    now = datetime.now()
+    items = list(targets.items())
+
+    def _fetch_one(item):
+        (host, cid, clazz), course_name = item
+        exam_url = f'https://{host}/mooc-ans/exam/phone/task-list?courseId={cid}&classId={clazz}'
+        try:
+            markup, base = fetch_html(context, exam_url)
+            return (host, cid, clazz), course_name, markup, base, None
+        except Exception as exc:
+            return (host, cid, clazz), course_name, '', exam_url, f'{course_name or cid} 考试列表读取失败：{safe_error(exc)}'
+
+    if http_pool.supports_concurrency(context) and len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, len(items))) as pool:
+            results = list(pool.map(_fetch_one, items))
+    else:
+        results = [_fetch_one(it) for it in items]
+
+    for (_host, cid, clazz), course_name, markup, base, warn in results:
+        if warn:
+            stats.setdefault('warnings', []).append(warn)
+            continue
+        root = dom.parse(markup)
+        seen_urls = set()
+        for li in root.all('li'):
+            raw_link = li.attrs.get('data') or ''
+            if not raw_link:
+                anchor = li.first('a', attr='href')
+                raw_link = anchor.attrs.get('href', '') if anchor else ''
+            if not raw_link:
+                continue
+            url = html.unescape(urljoin(base, raw_link))
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            title = dom.clean_text(li.first('p') or li.first('h3') or li.first('a') or li)
+            if not title:
+                continue
+            row_text = dom.clean_text(li)
+            status = dom.explicit_status(row_text)
+            start, deadline = time_fields(row_text)
+            candidate = {
+                'source_kind': 'exam',
+                'readonly': True,
+                'course': course_name,
+                'title': title,
+                'status': status,
+                'list_url': url,
+                'entry_url': url,
+                'identities': dom.url_identity(url) or [f'exam:{cid}:{clazz}:{hashlib.sha256(title.encode()).hexdigest()[:12]}'],
+                'start': start,
+                'deadline': deadline,
+                'list_checked_at': now_iso(),
+                'status_checked_at': now_iso(),
+            }
+            if only is None and is_stale_old_row(candidate, now=now):
+                continue
+            if _sink is not None:
+                _sink.append(candidate)
+            else:
+                merge_record(state['assignments'], candidate)
+
+
+def collect_course_activities(context, state, stats, *, only=None, _snapshot=None, _sink=None):
+    """Scan PBL tasks (/page/renwuNew/stuRenwuList) and active course activities (filtering noise)."""
+    records_view = _snapshot if _snapshot is not None else state['assignments']
+    targets = _active_course_targets_for_extras(state, records_view, only=only)
+    if not targets:
+        return
+    now = datetime.now()
+    items = list(targets.items())
+
+    def _fetch_pair(task):
+        key_tuple, course_name, kind, url = task
+        try:
+            res = fetch_html(context, url)
+            return key_tuple, course_name, kind, url, res
+        except Exception:
+            return key_tuple, course_name, kind, url, ('', url)
+
+    tasks = []
+    for (host, cid, clazz), course_name in items:
+        pbl_url = f'https://{host}/page/renwuNew/stuRenwuList?courseId={cid}&clazzId={clazz}'
+        act_url = f'https://mobilelearn.chaoxing.com/widget/pcpick/stu/index?courseId={cid}&jclassId={clazz}'
+        tasks.append(((host, cid, clazz), course_name, 'pbl', pbl_url))
+        tasks.append(((host, cid, clazz), course_name, 'act', act_url))
+
+    if http_pool.supports_concurrency(context) and len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, len(tasks))) as pool:
+            raw_results = list(pool.map(_fetch_pair, tasks))
+    else:
+        raw_results = [_fetch_pair(t) for t in tasks]
+
+    grouped = {}
+    for key_tuple, course_name, kind, url, res in raw_results:
+        slot = grouped.setdefault(key_tuple, {'name': course_name, 'pbl': ('', '', ''), 'act': ('', '', '')})
+        slot[kind] = (url, res[0], res[1])
+
+    results = [
+        (key_tuple, slot['name'], slot['pbl'][0], (slot['pbl'][1], slot['pbl'][2]), slot['act'][0], (slot['act'][1], slot['act'][2]))
+        for key_tuple, slot in grouped.items()
+    ]
+
+    for (_host, cid, clazz), course_name, pbl_url, (pbl_markup, pbl_base), act_url, (act_markup, _act_base) in results:
+        if pbl_markup:
+            root = dom.parse(pbl_markup)
+            for node in root.all('li') + root.all(cls='renwuItem'):
+                title = dom.clean_text(node.first('h3') or node.first('p') or node.first('a') or node)
+                if not title or len(title) > 120:
+                    continue
+                row_text = dom.clean_text(node)
+                status = dom.explicit_status(row_text)
+                if status == 'submitted':
+                    continue
+                anchor = node.first('a', attr='href')
+                raw_link = node.attrs.get('data') or (anchor.attrs.get('href') if anchor else '') or pbl_url
+                url = html.unescape(urljoin(pbl_base, raw_link))
+                start, deadline = time_fields(row_text)
+                candidate = {
+                    'source_kind': 'pbl_task',
+                    'course': course_name,
+                    'title': title,
+                    'status': status if status != 'unknown' else 'pending',
+                    'entry_url': url,
+                    'list_url': pbl_url,
+                    'identities': dom.url_identity(url) or [f'pbl:{cid}:{clazz}:{hashlib.sha256(title.encode()).hexdigest()[:12]}'],
+                    'start': start,
+                    'deadline': deadline,
+                    'list_checked_at': now_iso(),
+                    'status_checked_at': now_iso(),
+                }
+                if only is None and is_stale_old_row(candidate, now=now):
+                    continue
+                if _sink is not None:
+                    _sink.append(candidate)
+                else:
+                    merge_record(state['assignments'], candidate)
+
+        if act_markup:
+            root = dom.parse(act_markup)
+            for node in root.all(cls='Mct') + root.all('div', attr='onclick'):
+                row_text = dom.clean_text(node)
+                if not row_text or _ACTIVITY_NOISE_RE.search(row_text):
+                    continue
+                is_ongoing = ('进行中' in row_text or node.attrs.get('status') == '1')
+                is_target_type = bool(re.search(r'问卷|随堂练习|主题讨论|测验|作业', row_text))
+                if not (is_ongoing and is_target_type):
+                    continue
+                title_node = node.first('dd') or node.first('a') or node.first('p') or node
+                title = dom.clean_text(title_node)
+                if not title or _ACTIVITY_NOISE_RE.search(title):
+                    continue
+                active_id = node.attrs.get('activeid') or node.attrs.get('data-activeid') or ''
+                if not active_id:
+                    m = re.search(r'activeDetail\(\s*(\d+)', node.attrs.get('onclick') or '')
+                    active_id = m.group(1) if m else ''
+                url = f'https://mobilelearn.chaoxing.com/v2/apis/active/getPPTActiveInfo?activeId={active_id}' if active_id else act_url
+                start, deadline = time_fields(row_text)
+                candidate = {
+                    'source_kind': 'course_activity',
+                    'course': course_name,
+                    'title': title,
+                    'status': 'pending',
+                    'entry_url': url,
+                    'list_url': act_url,
+                    'identities': [f'activity:{cid}:{clazz}:{active_id or hashlib.sha256(title.encode()).hexdigest()[:12]}'],
+                    'start': start,
+                    'deadline': deadline,
+                    'list_checked_at': now_iso(),
+                    'status_checked_at': now_iso(),
+                }
+                if _sink is not None:
+                    _sink.append(candidate)
+                else:
+                    merge_record(state['assignments'], candidate)
 
 IMAGE_MIME_SUFFIX = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp'}
 
@@ -1208,19 +1914,178 @@ def update_metadata(record, markup, url):
         record.pop('metadata_needs_check', None)
     elif re.search(r'(?:截止|结束)(?:时间|日期)?\s*[：:]?\s*(?:不限|无限制|永久|无截止|未设置)|不限时|无截止时间', text):
         record.update(deadline=None, deadline_kind='none', deadline_source='detail')
-    if re.search(r'作业已截止|作业已结束|超过截止时间|不在作答时间|本课程已结课|作业不支持作答', text):
+    sup_match = re.search(r'补交截止(?:时间|日期)?\s*[：:]\s*([^\r\n]+)', text)
+    if sup_match:
+        sup_time = standard_time(sup_match.group(1), record.get('deadline') or record.get('start'))
+        if sup_time:
+            record['supplement_deadline'] = sup_time
+    url_path = urlsplit(url).path.lower()
+    now = datetime.now()
+    dl_dt = parse_datetime(record.get('deadline'))
+    is_not_started = dom.explicit_status(text) == 'not_started' and not dom.parse_questions(markup, url)
+    has_submit_ctrl = bool(
+        re.search(r'id=["\']submitForm["\']|saveWork|submitWork|btnSubmit|提交作业', markup, re.I)
+        or dom.parse_questions(markup, url)
+    )
+    if is_not_started:
+        record['status'] = 'not_started'
+        record['lifecycle_status'] = 'not_started'
+        record['availability'] = 'not_started'
+        start_dt = parse_datetime(record.get('start'))
+        record['status_label'] = f'未开始 · {start_dt.month:02d}月{start_dt.day:02d}日 {start_dt:%H:%M} 开放' if start_dt else '未开始'
+    elif re.search(r'已过时效|作业已截止|作业已结束|超过截止时间|不在作答时间|本课程已结课|作业不支持作答|已过补交时间', text):
         record['availability'] = 'closed'
-    elif re.search(r'/selectworkquestionyipiyue(?:/|$)', urlsplit(url).path, re.I):
+        record['lifecycle_status'] = 'closed_unsubmitted'
+        record['status_label'] = '已过期未交'
+        record['overdue_probe_deadline'] = record.get('deadline')
+        record['overdue_probed_at'] = now_iso()
+    elif re.search(r'/(?:selectworkquestionyipiyue|preview|view)(?:/|$)', url_path):
         record['availability'] = 'closed'
-    elif re.search(r'/do(?:home)?work', urlsplit(url).path, re.I) and ((parse_datetime(record.get('deadline')) or datetime.min) > datetime.now() or record.get('deadline_kind') == 'none'):
-        record.pop('availability', None)
+        if record.get('status') != 'submitted':
+            record['lifecycle_status'] = 'closed_unsubmitted'
+            record['status_label'] = '已过期未交'
+            record['overdue_probe_deadline'] = record.get('deadline')
+            record['overdue_probed_at'] = now_iso()
+    elif re.search(r'/(?:dowork|dohomeworknew|dohomework)(?:/|$)', url_path):
+        if dl_dt and dl_dt <= now and has_submit_ctrl:
+            record['availability'] = 'overdue_open'
+            record['lifecycle_status'] = 'overdue_open'
+            record['status_label'] = '已过期，可补交'
+            record['submission_note'] = '已过期，可补交'
+            record['overdue_probe_deadline'] = record.get('deadline')
+            record['overdue_probed_at'] = now_iso()
+        elif (dl_dt and dl_dt > now) or record.get('deadline_kind') == 'none':
+            record.pop('availability', None)
+            if record.get('lifecycle_status') in {'overdue_open', 'closed_unsubmitted', 'not_started'}:
+                record['lifecycle_status'] = 'ongoing'
     if not deadline and record.get('deadline_kind') != 'none' and not record.get('deadline'):
         record['deadline_reason'] = '平台页面未显示截止时间，暂列待核实'
     if re.search(r'作业已提交|您已提交|提交成功', text):
         record['status'] = 'submitted'
+        record['lifecycle_status'] = 'submitted'
     record['identities'] = sorted(set(record.get('identities') or []) | set(dom.page_identity(markup, url)))
     record['metadata_checked_at'] = now_iso()
     return text
+
+def _playwright_render_fallback(context, url, record):
+    """L4/L5 fallback: render page via Playwright if context supports new_page, and capture core screenshot."""
+    if not url or not hasattr(context, 'new_page') or not callable(getattr(context, 'new_page', None)):
+        return {'html': '', 'screenshot': b'', 'reason': '当前为纯 HTTP 快速上下文，未启用无头渲染'}
+    page = None
+    try:
+        page = context.new_page()
+        page.goto(url, wait_until='networkidle', timeout=18000)
+        raw_html = page.content()
+        rendered_html = raw_html if isinstance(raw_html, str) else ''
+        shot_bytes = b''
+        try:
+            locator = page.locator('.mark_table, .questionLi, .singleQuesId, .main, body').first
+            candidate = locator.screenshot(type='png')
+            if isinstance(candidate, (bytes, bytearray)):
+                shot_bytes = bytes(candidate)
+        except Exception:
+            try:
+                candidate = page.screenshot(type='png', full_page=False)
+                if isinstance(candidate, (bytes, bytearray)):
+                    shot_bytes = bytes(candidate)
+            except Exception:
+                shot_bytes = b''
+        return {'html': rendered_html, 'screenshot': shot_bytes, 'reason': '已执行 Playwright 无头渲染'}
+    except Exception as exc:
+        return {'html': '', 'screenshot': b'', 'reason': f'无头渲染失败: {safe_error(exc)}'}
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
+def _save_l5_screenshot(record, shot_bytes):
+    if not isinstance(shot_bytes, (bytes, bytearray)) or not shot_bytes:
+        return ''
+    assets_dir = CONTENT_DIR / 'assets'
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(record.get('key') or record.get('entry_url') or shot_bytes[:64]).encode()).hexdigest()[:16]
+    name = f'snap_{digest}.png'
+    (assets_dir / name).write_bytes(bytes(shot_bytes))
+    return f'/assets/{name}'
+
+
+def _build_degradation_card(record, tried_paths, screenshot_url=''):
+    missing = []
+    if not record.get('questions'):
+        missing.append('题目正文与作答控件')
+    if not record.get('deadline') and record.get('deadline_kind') != 'none':
+        missing.append('截止时间')
+    actions = []
+    if screenshot_url:
+        actions.append({'type': 'screenshot', 'label': '查看页面截图', 'url': screenshot_url})
+    for doc in record.get('extracted_docs') or []:
+        if doc.get('api_url'):
+            actions.append({'type': 'doc', 'label': f'打开缓存文档: {doc.get("name", "文档")}', 'url': doc['api_url']})
+    actions.append({'type': 'refresh', 'label': '重新读取题目'})
+    if record.get('entry_url') or record.get('work_url'):
+        actions.append({'type': 'open', 'label': '打开原网页核对'})
+    sanitized_paths = []
+    for item in tried_paths or []:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if entry.get('url'):
+            entry['url'] = redact_sensitive(entry['url'])
+        if entry.get('reason'):
+            entry['reason'] = redact_sensitive(entry['reason'])
+        sanitized_paths.append(entry)
+    return {
+        'missing_fields': missing or ['题目正文'],
+        'tried_paths': sanitized_paths,
+        'available_actions': actions,
+        'screenshot_url': screenshot_url,
+    }
+
+
+def _read_question_asset_bytes(src):
+    if not isinstance(src, str) or not src.startswith('/assets/'):
+        return None
+    name = src.removeprefix('/assets/').split('?', 1)[0]
+    if not name or '/' in name or '\\' in name or '..' in name:
+        return None
+    assets_root = (CONTENT_DIR / 'assets').resolve()
+    candidate = (assets_root / name).resolve()
+    if candidate.parent != assets_root or not candidate.is_file():
+        return None
+    try:
+        return candidate.read_bytes()
+    except OSError:
+        return None
+
+
+def _cache_record_docs(context, attachments):
+    if not attachments or not hasattr(context, 'request'):
+        return []
+    docs_dir = CONTENT_DIR / 'docs'
+    cached_list = []
+    for att in attachments[:5]:
+        url = att.get('url') or ''
+        name = att.get('name') or urlsplit(url).path.rsplit('/', 1)[-1] or 'attachment'
+        ext = Path(name).suffix.lower() or Path(urlsplit(url).path).suffix.lower()
+        if ext not in docs.ALLOWED_DOC_EXTS:
+            continue
+        if not name.lower().endswith(ext):
+            name = name + ext
+        resp = None
+        try:
+            resp = context.request.get(url, timeout=12000, fail_on_status_code=False)
+            if resp.status == 200:
+                meta = docs.cache_document(resp.body(), name, docs_dir=docs_dir, source_url=url)
+                cached_list.append(meta)
+        except Exception:
+            continue
+        finally:
+            lab.dispose_response(resp)
+    return cached_list
+
 
 def read_content(context, record, stats):
     if record.get('source_kind') == lab.SOURCE_KIND:
@@ -1233,19 +2098,38 @@ def read_content(context, record, stats):
         if patch.get('questions'):
             patch['content_version'] = CONTENT_VERSION
         record.update(patch)
+        if hasattr(lab, 'read_report_extras'):
+            try:
+                record.update(lab.read_report_extras(context, record, docs_dir=CONTENT_DIR / 'docs'))
+            except Exception:
+                pass
         record.pop('metadata_needs_check', None)
+        update_field_sources(record)
         return
     url = record.get('entry_url') or record.get('list_url') or record.get('work_url')
     if not url:
         record['content_status'] = '缺少作答入口，等待通知或课程列表补全'
+        update_field_sources(record)
         return
     stats['details'] += 1
+    tried_paths = [{'level': 'L1', 'name': '直连作业入口', 'url': url, 'reason': '已请求'}]
     from homework_navigation import resolve_empty_work_fallback, resolve_work_page
     markup, final = resolve_work_page(context, record, fetch_html)
+    if final != url:
+        tried_paths.append({'level': 'L2', 'name': '入口导航解析', 'url': final, 'reason': '已跳转至作答页'})
     if not (record.get('status') == 'submitted' and re.search(r'/getallwork', urlsplit(final).path, re.I)):
         update_metadata(record, markup, final)
     record['content_entry_checked'] = url
     record['work_url'] = final
+    if record.get('lifecycle_status') == 'not_started' or record.get('status') == 'not_started':
+        start_dt = parse_datetime(record.get('start'))
+        label = f'未开始 · {start_dt.month:02d}月{start_dt.day:02d}日 {start_dt:%H:%M} 开放' if start_dt else '未开始'
+        record['status_label'] = label
+        record['content_status'] = label
+        if record.get('question_summary'):
+            record['requirements'] = record['question_summary']
+        update_field_sources(record)
+        return
     if record_group(record) == 'history':
         return
     download = asset_downloader(context)
@@ -1263,10 +2147,26 @@ def read_content(context, record, stats):
         with ThreadPoolExecutor(max_workers=min(4, len(img_urls))) as pool:
             list(pool.map(download, img_urls))
     questions = dom.parse_questions(markup, final, download)
+    # Mobile single-question paging: pull remaining questions via answer-sheet/next links.
+    if questions:
+        page_links = dom.extract_mobile_question_links(markup, final)
+        if len(page_links) > len(questions):
+            seen_qids = {q['id'] for q in questions}
+            for link in page_links[:80]:
+                try:
+                    sub_markup, sub_final = fetch_html(context, link)
+                    for sq in dom.parse_questions(sub_markup, sub_final, download):
+                        if sq['id'] not in seen_qids:
+                            seen_qids.add(sq['id'])
+                            questions.append(sq)
+                except Exception:
+                    continue
     if not questions:
+        tried_paths.append({'level': 'L3', 'name': '空题回退探测', 'reason': '常规 DOM 未解析到题目'})
         fallback = resolve_empty_work_fallback(context, record, final, markup, fetch_html, asset=download)
         if isinstance(fallback, dict) and fallback.get('mode') == 'renwu_task':
             _apply_renwu_fallback(record, fallback)
+            update_field_sources(record)
             return
         if isinstance(fallback, dict) and fallback.get('mode') == 'html':
             fb_markup = fallback.get('markup') or ''
@@ -1279,10 +2179,37 @@ def read_content(context, record, stats):
                 return
             markup, final = fb_markup, fb_final
             questions = dom.parse_questions(markup, final, download)
+    shot_url = ''
+    if not questions:
+        l4 = _playwright_render_fallback(context, final, record)
+        tried_paths.append({'level': 'L4', 'name': 'Playwright 无头渲染', 'reason': l4.get('reason', '')})
+        if l4.get('html'):
+            rendered_questions = dom.parse_questions(l4['html'], final, download)
+            if rendered_questions:
+                questions = rendered_questions
+                markup = l4['html']
+                record['l4_rendered'] = True
+        if not questions:
+            shot_url = _save_l5_screenshot(record, l4.get('screenshot'))
+            tried_paths.append({'level': 'L5', 'name': '核心区域截图兜底', 'reason': '已保存页面截图' if shot_url else '未获取到可截图页面'})
     if not questions:
         if not record.get('questions'):
             record['content_status'] = '页面没有可识别的原题，未把摘要或题号列表存为题目'
+            card = _build_degradation_card(record, tried_paths, shot_url)
+            record['degradation_card'] = card
+            log('DEGRADATION ' + json.dumps({
+                'course': record.get('course') or '',
+                'title': record.get('title') or '',
+                'missing_fields': card['missing_fields'],
+                'tried_levels': [p.get('level') for p in card['tried_paths']],
+                'actions': [a.get('type') for a in card['available_actions']],
+            }, ensure_ascii=False))
+        update_field_sources(record)
         return
+    record.pop('degradation_card', None)
+    # Image OCR (docs.enrich_questions_ocr) is intentionally not run here: its
+    # text was not used anywhere, while downloading and recognising every image
+    # on each refresh made refreshes minutes slower.
     record['questions'] = questions
     # Old versions collected links from the entire page, including plugin updates.
     # Keep that snapshot, but display only links inside verified question content.
@@ -1295,6 +2222,9 @@ def read_content(context, record, stats):
                 if href.startswith(('https://', 'http://')) and not dom.platform_page_url(href):
                     attachments.setdefault(href, {'name': dom.clean_text(anchor) or '题目附件', 'url': href})
     record['attachments'] = list(attachments.values())
+    cached_docs = _cache_record_docs(context, record['attachments'])
+    if cached_docs:
+        record['extracted_docs'] = cached_docs
     record['content_version'] = CONTENT_VERSION
     record['content_status'] = 'ready'
     record['content_last_read'] = now_iso()
@@ -1309,6 +2239,7 @@ def read_content(context, record, stats):
         record['status'] = 'pending'
     if not record['content_complete']:
         record['content_status'] = '已读取部分题目，请在原页面核对剩余题目'
+    update_field_sources(record)
 
 def needs_identity_probe(record, records):
     """Read a historical candidate once to resolve an uncertain legacy sibling."""
@@ -1499,10 +2430,21 @@ def _collect_top_level_parallel(context, state, stats):
     def _run_labs():
         collect_lab_reports(context, state, lab_stats, _snapshot=state_snapshot, _sink=lab_sink)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    extra_sink = []
+
+    def _run_extra(extra_fn):
+        if fetch_html is _DEFAULT_FETCH_HTML and COURSES_URL == _DEFAULT_COURSES_URL:
+            try:
+                extra_fn(context, state, {'warnings': []}, _snapshot=state_snapshot, _sink=extra_sink)
+            except Exception:
+                pass
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
         f_notice = pool.submit(_run_notices)
         f_course = pool.submit(_run_courses)
         f_lab = pool.submit(_run_labs)
+        f_exams = pool.submit(_run_extra, collect_exams)
+        f_acts = pool.submit(_run_extra, collect_course_activities)
         for name, fut in (('notice', f_notice), ('course', f_course), ('lab', f_lab)):
             try:
                 fut.result()
@@ -1513,6 +2455,11 @@ def _collect_top_level_parallel(context, state, stats):
                     course_err = exc
                 else:
                     lab_err = exc
+        for fut in (f_exams, f_acts):
+            try:
+                fut.result()
+            except Exception:
+                pass
 
     connected = False
     if notice_err is None:
@@ -1549,6 +2496,8 @@ def _collect_top_level_parallel(context, state, stats):
         stats['warnings'].extend(sub['warnings'])
 
     _replay_collectors(state, notice_items, course_items, lab_sink)
+    for extra_item in extra_sink:
+        merge_record(state['assignments'], extra_item)
     if course_meta_out.get('course_meta'):
         state.setdefault('course_meta', {}).update(course_meta_out['course_meta'])
     skipped_dormant = set(course_meta_out.get('skipped_dormant') or ())
@@ -1618,6 +2567,11 @@ def _is_auth_warning_or_error(text):
     return 'LOGIN_REQUIRED' in value or '登录' in value or '请先登录' in value
 
 
+def _is_risk_warning_or_error(text):
+    value = str(text or '')
+    return any(marker in value for marker in ('请求过于频繁', 'HTTP 429', 'HTTP 503', '滑块', '验证码', '安全校验'))
+
+
 def _run_single_refresh_pass(context, state, stats, force_key, verified_sites):
     """Refresh a single assignment, running task-list status and detail read in parallel when safe."""
     selected = state['assignments'].get(force_key) or {}
@@ -1667,8 +2621,8 @@ def _run_single_refresh_pass(context, state, stats, force_key, verified_sites):
             stats['warnings'].extend(course_stats['warnings'])
             stats['details'] += read_stats['details']
             stats['warnings'].extend(read_stats['warnings'])
-            if meta_out:
-                state.setdefault('course_meta', {}).update(meta_out)
+            if meta_out.get('course_meta'):
+                state.setdefault('course_meta', {}).update(meta_out['course_meta'])
             for candidate in rows_sink:
                 merge_record(state['assignments'], candidate)
             if course_err is not None:
@@ -1730,13 +2684,23 @@ def _collect_eligible_records(state, stats, force_key=None):
             continue
         identity_probe = record.get('source_kind') != lab.SOURCE_KIND and needs_identity_probe(record, state['assignments'])
         entry_upgrade = record.get('source_kind') != lab.SOURCE_KIND and needs_entry_upgrade(record)
-        if record_group(record) == 'history' and key != force_key and not record.get('metadata_needs_check') and not identity_probe:
+        dl_dt = parse_datetime(record.get('deadline'))
+        needs_overdue_probe = (
+            record.get('source_kind') != lab.SOURCE_KIND
+            and record.get('status') == 'pending'
+            and dl_dt is not None
+            and dl_dt <= datetime.now()
+            and not effective_record(record).get('local_settings', {}).get('completed')
+            and (record.get('availability') not in {'closed', 'overdue_open'}
+                 or (record.get('availability') == 'closed'
+                     and record.get('overdue_probe_deadline') != record.get('deadline')))
+        )
+        if record_group(record) == 'history' and key != force_key and not record.get('metadata_needs_check') and not identity_probe and not needs_overdue_probe:
             continue
         attempted = parse_datetime(record.get('content_attempted_at'))
         valid = record.get('content_version') == CONTENT_VERSION and bool(record.get('questions'))
-        checked = parse_datetime(record.get('content_last_read') if record.get('source_kind') == lab.SOURCE_KIND
-                                 else record.get('metadata_checked_at'))
-        due = record.get('metadata_needs_check') or not checked or datetime.now() - checked > METADATA_MAX_AGE
+        checked = parse_datetime(record.get('content_last_read') or record.get('metadata_checked_at'))
+        due = record.get('metadata_needs_check') or not checked or datetime.now() - checked > METADATA_MAX_AGE or needs_overdue_probe
         if (record.get('content_error') == '网页作业标识与目标不一致，已停止读取'
                 and not record.get('alias_retry_done')):
             record['alias_retry_done'] = True
@@ -1746,6 +2710,10 @@ def _collect_eligible_records(state, stats, force_key=None):
                 and not record.get('phone_paging_verified')):
             record['phone_paging_verified'] = True
             due = True
+        if not force_key and review_retry_pending(record):
+            # Repeatedly unresolved review items are re-read at most once a day.
+            stats['cache_hits'] += 1
+            continue
         if skipped_by_cache(record, force_key=bool(force_key), valid=valid, due=due,
                             attempted=attempted, identity_probe=identity_probe,
                             entry_upgrade=entry_upgrade):
@@ -1757,7 +2725,56 @@ def _collect_eligible_records(state, stats, force_key=None):
     return eligible
 
 
+SCHOOL_RECORDS_UNREACHABLE = '学校站点当前无法访问，学校站点上的作业暂不更新'
+
+# A 待核实 record that is still unresolved after this many consecutive reads
+# is re-read at most once per REVIEW_RETRY_INTERVAL. These fields are kept
+# apart from content_attempted_at, which a successful login clears.
+REVIEW_FAILURES_BEFORE_DAILY = 2
+REVIEW_RETRY_INTERVAL = timedelta(days=1)
+
+
+def review_retry_pending(record):
+    retry_after = parse_datetime(record.get('review_retry_after'))
+    return bool(retry_after and datetime.now() < retry_after and record_group(record) == 'review')
+
+
+def _track_review_reads(state, keys):
+    aliases = state.get('record_aliases') or {}
+    seen = set()
+    for key in keys:
+        key = resolve_alias(aliases, key)
+        record = state['assignments'].get(key)
+        if key in seen or not record:
+            continue
+        seen.add(key)
+        if record_group(record) != 'review':
+            record.pop('review_read_failures', None)
+            record.pop('review_retry_after', None)
+            continue
+        failures = int(record.get('review_read_failures') or 0) + 1
+        record['review_read_failures'] = failures
+        if failures >= REVIEW_FAILURES_BEFORE_DAILY:
+            record['review_retry_after'] = (datetime.now() + REVIEW_RETRY_INTERVAL).isoformat(timespec='seconds')
+
+
 def _read_eligible_records(context, state, stats, eligible, verified_sites):
+    if eligible and _school_site_unreachable():
+        # Reading them would only fail; keep their last known content instead.
+        import homework_retention as retention
+        kept = [item for item in eligible if retention.platform(item[1]) != 'school']
+        if len(kept) != len(eligible):
+            stats['warnings'].append(SCHOOL_RECORDS_UNREACHABLE)
+            eligible = kept
+            if not eligible:
+                return
+    try:
+        _read_records_now(context, state, stats, eligible, verified_sites)
+    finally:
+        _track_review_reads(state, [item[0] for item in eligible])
+
+
+def _read_records_now(context, state, stats, eligible, verified_sites):
     if http_pool.supports_concurrency(context) and len(eligible) > 1:
         PROGRESS(f'正在并发读取 {len(eligible)} 份作业详情…')
         work_copies = []
@@ -1844,8 +2861,8 @@ def _check_once(headless=True, force_key=None, on_auth=None):
                 context = open_context(playwright, headless)
             stack.callback(close_context, context)
             verified_sites = {'chaoxing': True, 'school': True}
-            fast_single = bool(headless and force_key and getattr(context, 'is_fast_http_context', False) is True)
-            if headless and not fast_single:
+            fast_optimistic = bool(headless and getattr(context, 'is_fast_http_context', False) is True)
+            if headless and not fast_optimistic:
                 import homework_auth
                 auth = homework_auth.status(restore=True, context=context, progress=PROGRESS, on_state=on_auth)
                 verified_sites = dict(auth.get('sites') or {})
@@ -1860,23 +2877,49 @@ def _check_once(headless=True, force_key=None, on_auth=None):
                     and collect_course_rows is _DEFAULT_COLLECT_COURSE_ROWS
                     and collect_lab_reports is _DEFAULT_COLLECT_LAB_REPORTS
                 )
-                if unpatched_collectors and http_pool.supports_concurrency(context):
-                    connected = _collect_top_level_parallel(context, state, stats)
-                else:
+                def _run_top_level():
+                    if unpatched_collectors and http_pool.supports_concurrency(context):
+                        return _collect_top_level_parallel(context, state, stats)
+                    ok = False
                     for collector in (collect_notices, collect_course_rows, collect_lab_reports):
                         try:
                             collector(context, state, stats)
-                            connected = True
+                            ok = True
                         except Exception as exc:
                             stats['warnings'].append(safe_error(exc))
+                    return ok
+
+                connected = _run_top_level()
+                if fast_optimistic:
+                    import homework_auth
+                    has_auth_warn = any(_is_auth_warning_or_error(w) for w in stats['warnings'])
+                    has_risk_warn = any(_is_risk_warning_or_error(w) for w in stats['warnings'])
+                    need_auth_retry = has_auth_warn or ((not connected) and not has_risk_warn)
+                    if need_auth_retry:
+                        stats['warnings'] = [w for w in stats['warnings'] if not _is_auth_warning_or_error(w)]
+                        if isinstance(state.get('course_catalog'), dict):
+                            state['course_catalog'].pop('fetched_at', None)
+                        auth = homework_auth.status(restore=True, context=context, progress=PROGRESS, on_state=on_auth)
+                        verified_sites = dict(auth.get('sites') or {})
+                        if not any(auth['sites'].values()):
+                            raise RuntimeError('请先登录作业通')
+                        if not auth['logged_in']:
+                            stats['warnings'].append('部分站点尚未登录')
+                        connected = _run_top_level() or connected
+                    else:
+                        homework_auth.status(restore=False, context=context, progress=PROGRESS, on_state=on_auth, skip_probe=True)
                 reconcile_aliases(state)
+                courses.heal_unnamed_courses(state, log_fn=log)
+                cat_courses = (state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else None
+                if isinstance(cat_courses, list) and cat_courses:
+                    courses.archive_past_semester_records(state, cat_courses, draft_keys=_nonempty_draft_keys())
                 eligible = _collect_eligible_records(state, stats, force_key=None)
                 _read_eligible_records(context, state, stats, eligible, verified_sites)
             else:
                 connected = True
                 _run_single_refresh_pass(context, state, stats, force_key, verified_sites)
                 target_rec = state['assignments'].get(resolve_alias(state.get('record_aliases') or {}, force_key)) or {}
-                need_auth_retry = fast_single and (
+                need_auth_retry = fast_optimistic and (
                     any(_is_auth_warning_or_error(w) for w in stats['warnings'])
                     or _is_auth_warning_or_error(target_rec.get('content_error'))
                 )
@@ -1897,6 +2940,7 @@ def _check_once(headless=True, force_key=None, on_auth=None):
     state['last_check'] = now_iso()
     if connected:
         state['last_success'] = now_iso()
+    stats['field_completeness'] = summarize_field_completeness(state.get('assignments'))
     state['last_stats'] = stats
     save_state(state)
     try:
@@ -2006,7 +3050,8 @@ LOGIN_TARGET_PLATFORM = None
 # Visible-login targets for the CLI (--login). homework_auth keeps the fuller
 # pair for the in-app flow - its school entry carries fid/refer and lands on the
 # form directly - so this table is the minimal equivalent, not a copy to sync.
-LOGIN_URLS = {'chaoxing': NOTICE_URL, 'school': 'https://passport.istudy.szpu.edu.cn/'}
+LOGIN_URLS = {'chaoxing': 'https://passport2.chaoxing.com/login?refer=' + quote(NOTICE_URL, safe=''),
+              'school': 'https://passport.istudy.szpu.edu.cn/'}
 
 
 def login_page_platform(url):
@@ -2052,7 +3097,8 @@ def login_mode(platform='chaoxing'):
         try:
             browser = runtime.connect_browser_direct(playwright, CHAOXING_CDP_URL, timeout=1000)
         except Exception:
-            ensure_chrome()
+            # Launch straight onto the login page, not the fill splash screen.
+            ensure_chrome(target_url)
             browser = None
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:

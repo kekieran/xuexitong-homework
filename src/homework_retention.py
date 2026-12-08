@@ -12,11 +12,14 @@ import homework_engine as engine
 import homework_school as school
 
 SUMMARY_FIELDS = frozenset(('key', 'title', 'course', 'status', 'availability',
+    'lifecycle_status', 'status_label', 'submission_note', 'status_source',
+    'inferred_basis', 'supplement_deadline',
     'deadline', 'deadline_kind', 'deadline_source', 'deadline_reason',
     'deadline_notice_time', 'start', 'first_seen', 'last_seen', 'identities',
     'source_notice_ids', 'entry_url', 'answer_url', 'work_url', 'list_url',
     'metadata_checked_at', 'status_checked_at', 'notice_sent', 'local_settings',
-    'group', 'history_cleaned_at', 'source_kind', 'published_at', 'lab_report'))
+    'group', 'history_cleaned_at', 'source_kind', 'published_at', 'lab_report',
+    'draft_snapshot'))
 
 
 def summary(record):
@@ -24,7 +27,8 @@ def summary(record):
     if isinstance(result.get('lab_report'), dict):
         result['lab_report'] = {key: value for key, value in result['lab_report'].items()
             if key in {'origin', 'fid', 'report_id', 'type', 'upload_type', 'course_id', 'belong_type',
-                       'is_virtual', 'group_mode', 'status_code', 'status_label', 'read_at'}}
+                       'is_virtual', 'group_mode', 'status_code', 'status_label', 'read_at',
+                       'allow_makeup', 'total_score', 'resubmit_limit', 'rollback_reason', 'notice_mooc_class_ids'}}
     return result
 
 
@@ -185,6 +189,38 @@ def _size(path):
         return 0
 
 
+def _has_closed_evidence(record):
+    local = record.get('local_settings') or {}
+    return bool(
+        local.get('completed')
+        or local.get('resolution') in {'mark_completed', 'dismiss_notice'}
+        or record.get('status') == 'submitted'
+        or record.get('availability') == 'closed'
+        or record.get('lifecycle_status') == 'closed_unsubmitted'
+    )
+
+
+def _draft_snapshot(draft):
+    if isinstance(draft, str):
+        text = draft.strip()
+        return {'legacy_text': text} if text else None
+    if not isinstance(draft, dict):
+        return None
+    answers = {}
+    for qid, ans in (draft.get('answers') or {}).items():
+        if isinstance(ans, dict) and ans.get('value') not in (None, '', []):
+            answers[qid] = ans.get('value')
+    legacy = str(draft.get('legacy_text') or '').strip()
+    if not answers and not legacy:
+        return None
+    snap = {'updated_at': draft.get('updated_at')}
+    if answers:
+        snap['answers'] = answers
+    if legacy:
+        snap['legacy_text'] = legacy
+    return snap
+
+
 def plan_cleanup():
     """Read-only plan. Caller holds state/draft locks for an executable plan."""
     state = engine.read_json(engine.STATE_FILE, {'assignments': {}})
@@ -197,24 +233,51 @@ def plan_cleanup():
     def canonical(key):
         return engine.resolve_alias(aliases, key)
 
-    history = {key for key, r in state.get('assignments', {}).items()
-               if engine.record_group(dict(r, key=key)) == 'history'}
-    removed = []
-    for collection in ('assignments', 'merged_records'):
-        for key, record in next_state.get(collection, {}).items():
-            if canonical(key) in history:
-                removed.append(deepcopy(record))
-                compact = summary(record)
-                compact.setdefault('history_cleaned_at', engine.now_iso())
-                next_state[collection][key] = compact
+    nonempty_draft_canonicals = {
+        canonical(k) for k, d in drafts.items() if _draft_has_user_work(d)
+    }
+    history = set()
+    for key, r in state.get('assignments', {}).items():
+        eff = engine.effective_record(dict(r, key=key))
+        if engine.record_group(eff) != 'history':
+            continue
+        if canonical(key) in nonempty_draft_canonicals and not _has_closed_evidence(eff):
+            continue
+        history.add(key)
+
+    draft_snapshots = {}
     for key in list(next_drafts):
-        if canonical(key) in history:
-            removed.append(next_drafts.pop(key))
+        c_key = canonical(key)
+        if c_key in history:
+            popped = next_drafts.pop(key)
+            snap = _draft_snapshot(popped)
+            if snap:
+                draft_snapshots[c_key] = snap
+            removed.append(popped) if False else None  # collected below
+    # Re-run draft collection cleanly with removed list
+    next_drafts = deepcopy(drafts)
+    removed = []
+    for key in list(next_drafts):
+        c_key = canonical(key)
+        if c_key in history:
+            popped = next_drafts.pop(key)
+            removed.append(popped)
         else:
             merged = next_drafts[key].get('merged_drafts', {}) if isinstance(next_drafts[key], dict) else {}
             for old_key in list(merged):
                 if canonical(old_key) in history:
                     removed.append(merged.pop(old_key))
+
+    for collection in ('assignments', 'merged_records'):
+        for key, record in next_state.get(collection, {}).items():
+            c_key = canonical(key)
+            if c_key in history:
+                removed.append(deepcopy(record))
+                compact = summary(record)
+                if c_key in draft_snapshots and not compact.get('draft_snapshot'):
+                    compact['draft_snapshot'] = draft_snapshots[c_key]
+                compact.setdefault('history_cleaned_at', engine.now_iso())
+                next_state[collection][key] = compact
     pending = next_state.pop('history_cleanup_pending', [])
     candidates = references(removed)
     # Retry only previously planned, exact relative paths after a locked file.

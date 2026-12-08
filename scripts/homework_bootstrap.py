@@ -47,17 +47,19 @@ def environment_ready(root: Path) -> bool:
         if not Path(marker['base_executable']).is_file():
             return False
         code = (
-            'import sys,json,importlib.metadata; import playwright.sync_api; '
+            'import sys,json,importlib.metadata; import playwright.sync_api, pypdf; '
             'print(json.dumps({"version":list(sys.version_info[:2]),'
             '"prefix":sys.prefix,"base":sys.base_prefix,'
-            '"playwright":importlib.metadata.version("playwright")}))'
+            '"playwright":importlib.metadata.version("playwright"),'
+            '"pypdf":importlib.metadata.version("pypdf")}))'
         )
         result = subprocess.run([str(interpreter), '-I', '-c', code], capture_output=True, text=True, timeout=30, check=True)
         info = json.loads(result.stdout)
         return (MIN_PYTHON <= tuple(info['version']) <= MAX_PYTHON
                 and Path(info['prefix']).resolve() == environment.resolve()
                 and info['prefix'] != info['base']
-                and info['playwright'] == '1.55.0')
+                and info['playwright'] == '1.55.0'
+                and bool(info.get('pypdf')))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False
 

@@ -34,12 +34,14 @@ window.HomeworkWorkspace = (() => {
       percentage: total ? Math.round(answered * 100 / total) : 0, updated_at: draft.updated_at || null};
   }
   function dashboard(records, now = new Date()) {
-    const keys = Object.fromEntries(['active', 'review', 'history', 'today', 'within_3_days', 'within_7_days', ...Object.keys(labels)].map(k => [k, []]));
+    const keys = Object.fromEntries(['active', 'review', 'history', 'today', 'within_3_days', 'within_7_days', 'overdue_open', 'not_started', ...Object.keys(labels)].map(k => [k, []]));
     const endToday = new Date(now); endToday.setHours(24, 0, 0, 0);
     let answered = 0, total = 0;
     for (const r of [...records].sort((a,b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'))) {
       keys[r.group].push(r.key);
       if (r.group !== 'active') continue;
+      if (r.lifecycle_status === 'overdue_open' || r.availability === 'overdue_open') keys.overdue_open.push(r.key);
+      if (r.lifecycle_status === 'not_started' || r.status === 'not_started') keys.not_started.push(r.key);
       keys[r.progress.state].push(r.key);
       answered += r.progress.answered; total += r.progress.total;
       const deadline = new Date(r.deadline || NaN);
@@ -47,7 +49,9 @@ window.HomeworkWorkspace = (() => {
       if (deadline < endToday) keys.today.push(r.key);
       for (const days of [3, 7]) if (deadline - now <= days * 864e5) keys[`within_${days}_days`].push(r.key);
     }
-    return {version: 1, generated_at: now.toISOString(), counts: Object.fromEntries(Object.entries(keys).map(([k,v]) => [k,v.length])), questions: {answered,total}, keys};
+    const review_count = keys.review.length;
+    const review_ratio = records.length ? Math.round((review_count / records.length) * 10000) / 10000 : 0;
+    return {version: 1, generated_at: now.toISOString(), counts: Object.fromEntries(Object.entries(keys).map(([k,v]) => [k,v.length])), review_count, review_ratio, questions: {answered,total}, keys};
   }
   return Object.freeze({labels, hasValue, questionComplete, progress, dashboard});
 })();

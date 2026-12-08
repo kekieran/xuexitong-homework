@@ -117,6 +117,19 @@ def _school_entry(context, record, markup, url, fetch_html):
             if view_url:
                 record['work_url'] = view_url
             return ('_SUBMITTED_', view_url or metadata_url or url, _serialize(row))
+        if row_status == 'not_started':
+            start, deadline = engine.time_fields(row_text, record.get('start'))
+            if start:
+                record['start'] = start
+            if deadline:
+                record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
+                record.pop('metadata_needs_check', None)
+            record['status'] = 'not_started'
+            record['lifecycle_status'] = 'not_started'
+            record['availability'] = 'not_started'
+            record['metadata_checked_at'] = engine.now_iso()
+            record['identities'] = sorted(expected | {prefix + 'taskrefid:' + task})
+            return ('_NOT_STARTED_', metadata_url or url, _serialize(row))
     if redit not in {'0', '1'}:
         raise ValueError('此入口需要重做或不支持安全读取，请在原网页处理')
     # Use only the click handler shipped with this very course list.
@@ -142,6 +155,23 @@ def _school_entry(context, record, markup, url, fetch_html):
     except (ValueError, TypeError):
         raise ValueError('平台未返回有效作业资格信息') from None
     if str(gate.get('status')) != '0':
+        import homework_engine as engine
+        row_text = dom.clean_text(row)
+        start, deadline = engine.time_fields(row_text, record.get('start'))
+        if start:
+            record['start'] = start
+        if deadline:
+            record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
+        dl_dt = engine.parse_datetime(record.get('deadline'))
+        if dl_dt and dl_dt <= engine.datetime.now():
+            record['availability'] = 'closed'
+            record['lifecycle_status'] = 'closed_unsubmitted'
+            record['status_label'] = '已过期未交'
+            record['overdue_probe_deadline'] = record.get('deadline')
+            record['overdue_probed_at'] = engine.now_iso()
+            record['metadata_checked_at'] = engine.now_iso()
+            record['identities'] = sorted(expected | {prefix + 'taskrefid:' + task})
+            return ('_CLOSED_', gate_url, _serialize(row))
         raise ValueError('平台尚未允许进入该作业，请在原网页检查课程要求')
     expressions = re.findall(r'url\s*=\s*([^;]+);', script)
     expressions = [x for x in expressions if '/work/doHomeWorkNew?' in x and ('&reEdit=1' in x) == (redit == '1')]
@@ -255,6 +285,52 @@ def _prioritized_work_urls(urls, known_ids):
     return [u for _, u in ranked] + fallback
 
 
+def _extract_not_started_info(record, markup, final):
+    import homework_engine as engine
+    root = dom.parse(markup)
+    text = dom.clean_text(root)
+    if dom.explicit_status(text) != 'not_started' and not re.search(r'未开始|尚未开放', text):
+        return False
+    if dom.parse_questions(markup, final):
+        return False
+    start, deadline = engine.time_fields(text, record.get('start'))
+    if start:
+        record['start'] = start
+    if deadline:
+        record.update(deadline=deadline, deadline_kind='known', deadline_source='detail')
+        record.pop('metadata_needs_check', None)
+    summary_parts = []
+    for m in re.finditer(r'(单选题|多选题|判断题|填空题|简答题|论述题|计算题|编程题)\s*[：:（(]?\s*(\d+)\s*(?:题|道)?', text):
+        summary_parts.append(f'{m.group(1)} {m.group(2)} 题')
+    if not summary_parts:
+        m = re.search(r'(?:总题数|题目总数|题量|共)\s*[：:]?\s*(\d+)\s*(?:题|道)', text)
+        if m:
+            summary_parts.append(f'共 {m.group(1)} 题')
+    if summary_parts:
+        record['question_summary'] = '、'.join(dict.fromkeys(summary_parts))
+    record['status'] = 'not_started'
+    record['lifecycle_status'] = 'not_started'
+    record['availability'] = 'not_started'
+    start_dt = engine.parse_datetime(record.get('start'))
+    record['status_label'] = f'未开始 · {start_dt.month:02d}月{start_dt.day:02d}日 {start_dt:%H:%M} 开放' if start_dt else '未开始'
+    record['metadata_checked_at'] = engine.now_iso()
+    return True
+
+
+def _mooc2_task_target(markup, base):
+    if '/mooc2/work/task' not in urlsplit(base).path.lower():
+        return None
+    match = re.search(r"['\"]((?:/mooc-ans)?/mooc2/work/(?:dowork|view|preview)\?[^'\"]+)['\"]", markup, re.I)
+    if match:
+        return urljoin(base, match.group(1).replace('&amp;', '&'))
+    root = dom.parse(markup)
+    for a in root.all('a'):
+        href = html.unescape((a.attrs.get('href') or '').strip())
+        if re.search(r'/mooc2/work/(?:dowork|view|preview)', href, re.I):
+            return urljoin(base, href)
+    return None
+
+
 def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
     for _ in range(6):
         if entry in seen:
@@ -265,7 +341,7 @@ def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
             raise ValueError('作业登录或平台地址校验未通过')
         _check_permission(markup)
         school = _school_entry(context, record, markup, final, fetch_html)
-        if isinstance(school, tuple) and school[0] == '_SUBMITTED_':
+        if isinstance(school, tuple) and school[0] in {'_SUBMITTED_', '_CLOSED_', '_NOT_STARTED_'}:
             _, resolved_url, row_markup = school
             return row_markup, resolved_url
         if school:
@@ -281,8 +357,14 @@ def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
             record['identities'] = sorted(identities(record) | aliases)
         _update_verified_title(record, markup)
         record['identities'] = sorted(identities(record) | actual)
+        if _extract_not_started_info(record, markup, final):
+            return markup, final
         if dom.parse_questions(markup, final) and '/phone/' not in urlsplit(final).path:
             return markup, final
+        mooc2_next = _mooc2_task_target(markup, final)
+        if mooc2_next and mooc2_next not in seen and dom.platform_url(mooc2_next):
+            entry = mooc2_next
+            continue
         # An already observed PC URL is preferred to incomplete mobile paging.
         pc = next((u for u in urls if u not in seen and '/dohomeworknew' in urlsplit(u).path.lower() and set(dom.url_identity(u)) & identities(record)), None)
         if pc:

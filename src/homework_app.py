@@ -16,6 +16,7 @@ from pathlib import Path
 import homework_engine as backend
 import homework_auth
 import homework_accounts
+import homework_docs
 import homework_workspace as workspace
 import homework_retention as retention
 import homework_ai
@@ -27,6 +28,13 @@ UI_DIR = backend.runtime.UI_DIR
 RUNTIME_FILE = DATA_DIR / "ui_runtime.json"
 SETTINGS_FILE = DATA_DIR / "ui_settings.json"
 UPLOAD_DIR = DATA_DIR / "answer_attachments"
+_DEFAULT_UPLOAD_DIR = UPLOAD_DIR
+
+
+def _upload_dir():
+    if UPLOAD_DIR != _DEFAULT_UPLOAD_DIR:
+        return UPLOAD_DIR
+    return Path(backend.DATA_DIR) / "answer_attachments"
 # The complete front-end whitelist for Handler.do_GET: request path -> (file name
 # inside UI_DIR, Content-Type before the "; charset=utf-8" suffix). Every entry is
 # served with the __APP_TOKEN__ placeholder replaced by the session token.
@@ -42,7 +50,7 @@ COOKIE = "homework_session"
 JOB_LOCK = threading.Lock()
 JOB = {"busy": False, "action": "", "key": None, "message": "就绪", "revision": 0, "result": None}
 AUTH_LOCK = threading.Lock()
-AUTH = {"state": "checking", "sites": {"chaoxing": False, "school": False}}
+AUTH = {"state": "checking", "sites": {"chaoxing": False, "school": False}, "unreachable": []}
 STOP = threading.Event()
 MAINTENANCE = threading.Event()
 REMINDER_WAKE = threading.Event()
@@ -215,14 +223,25 @@ def reminder_clip(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 def reminder_line(record, now):
-    deadline = backend.parse_datetime(record.get('deadline'))
-    if deadline:
-        when = f'{reminder_day(deadline, now)} {deadline:%H:%M} 截止'
-        seconds = (deadline - now).total_seconds()
-        if 0 < seconds < 86400:
-            when += f' · {reminder_left(seconds)}'
+    lifecycle = record.get('lifecycle_status') or ''
+    if lifecycle == 'not_started' or record.get('status') == 'not_started':
+        start = backend.parse_datetime(record.get('start'))
+        when = f'未开始 · {start:%m月%d日 %H:%M} 开放' if start else '未开始 · 开放时间待定'
+    elif lifecycle == 'overdue_open' or record.get('availability') == 'overdue_open':
+        sup = backend.parse_datetime(record.get('supplement_deadline'))
+        when = f'已过期，可补交（{reminder_day(sup, now)} {sup:%H:%M} 截止）' if sup else '已过期，可补交'
+    elif lifecycle == 'redo':
+        deadline = backend.parse_datetime(record.get('deadline'))
+        when = f'退回待重做 · {reminder_day(deadline, now)} {deadline:%H:%M} 截止' if deadline else '退回待重做'
     else:
-        when = '截止时间未设置'
+        deadline = backend.parse_datetime(record.get('deadline'))
+        if deadline:
+            when = f'{reminder_day(deadline, now)} {deadline:%H:%M} 截止'
+            seconds = (deadline - now).total_seconds()
+            if 0 < seconds < 86400:
+                when += f' · {reminder_left(seconds)}'
+        else:
+            when = '截止时间未设置'
     name = f"{reminder_clip(record.get('course') or '未命名课程', 10)} · {reminder_clip(record.get('title') or '未命名作业', 14)}"
     progress = record.get('progress') or {}
     if progress.get('state') == 'complete':
@@ -310,6 +329,23 @@ def auth_snapshot():
     return snapshot
 
 
+def _keep_auth_after_network_error():
+    """A failed background check (timeout, dropped connection) says nothing
+    about the login itself. Keep the current state; only on the very first
+    check fall back to whether a saved session exists at all."""
+    with AUTH_LOCK:
+        if AUTH['state'] != 'checking':
+            return
+        try:
+            has_session = backend.http_pool.has_session_cookies(backend.DATA_DIR / 'browser_session.json')
+        except Exception:
+            has_session = False
+        if has_session:
+            AUTH.update(state='logged_in', sites={k: True for k in homework_auth.SITES}, unreachable=[])
+        else:
+            AUTH['state'] = 'login_required'
+
+
 def _probe_auth_async():
     try:
         with JOB_LOCK:
@@ -318,11 +354,12 @@ def _probe_auth_async():
         res = homework_auth.status(restore=False)
         set_auth(res)
     except Exception:
-        set_auth({'logged_in': False, 'sites': {k: False for k in homework_auth.SITES}})
+        _keep_auth_after_network_error()
 
 def set_auth(value):
     with AUTH_LOCK:
-        AUTH.update(state='logged_in' if value['logged_in'] else 'login_required', sites=value['sites'])
+        AUTH.update(state='logged_in' if value['logged_in'] else 'login_required', sites=value['sites'],
+                    unreachable=list(value.get('unreachable') or []))
     MAINTENANCE.set()
 
 def job_snapshot():
@@ -353,6 +390,7 @@ def start_job(action, key=None, credentials=None):
                 prep = None
                 auth_creds = dict(credentials or {})
                 auth_creds.pop('add_account', None)
+                in_window = auth_creds.pop('window', False) is True
                 has_alias = 'alias' in auth_creds
                 login_alias = auth_creds.pop('alias', None)
                 uname = (auth_creds.get('username') or '').strip()
@@ -360,19 +398,36 @@ def start_job(action, key=None, credentials=None):
                     auth_creds.pop('username', None)
                 if homework_accounts.is_isolated() and uname:
                     prep = homework_accounts.prepare_login(uname, alias=login_alias if has_alias else None)
-                    if auth_creds.get('restore') is not True:
+                    if auth_creds.get('restore') is not True and not in_window:
                         with AUTH_LOCK:
                             AUTH.update(state='checking', sites={k: False for k in homework_auth.SITES})
                 try:
-                    set_auth(homework_auth.status(**auth_creds, progress=progress, on_state=set_auth))
+                    if in_window:
+                        auth_result = homework_auth.login_in_window(
+                            progress=progress, on_state=set_auth, expected_uid=homework_accounts.active_uid())
+                    else:
+                        auth_result = homework_auth.status(**auth_creds, progress=progress, on_state=set_auth)
+                    set_auth(auth_result)
                     if auth_snapshot()['state'] != 'logged_in':
                         raise ValueError('登录尚未完成，请重试')
-                    result = {"message": "作业通已登录，两个站点的登录状态均已确认"}
-                except Exception:
+                    if auth_result.get('unreachable'):
+                        result = {"message": "学习通已登录；学校站点当前无法访问，稍后会自动重试", "warning": True}
+                    else:
+                        result = {"message": "作业通已登录，两个站点的登录状态均已确认"}
+                    backend.log(('窗口' if in_window else '') + '登录成功' + ('（学校站点暂时无法访问）' if auth_result.get('unreachable') else ''))
+                except Exception as exc:
+                    try:
+                        backend.log(('窗口' if in_window else '') + '登录失败：' + backend.safe_error(exc))
+                    except Exception:
+                        pass
                     if prep is not None and homework_accounts.is_isolated():
                         reg = homework_accounts.finalize_login(prep, username=uname, ok=False)
                         if prep.get('created_id') and reg.get('active_id') != prep.get('created_id'):
                             preserve_prev_auth = True
+                    if in_window:
+                        # A cancelled window sign-in says nothing about the saved
+                        # background session: re-check it instead of logging out.
+                        preserve_prev_auth = True
                     raise
                 else:
                     if prep is not None and homework_accounts.is_isolated():
@@ -425,8 +480,26 @@ def workspace_snapshot():
         overrides = backend.local_overrides()
         drafts = backend.read_json(backend.DRAFTS_FILE, {})
         records = []
+        seen_review_templates = {}
         for key, item in state.get('assignments', {}).items():
             record = dict(backend.effective_record(item, overrides), key=key, group=backend.record_group(item))
+            if record.get('status_source') != 'inferred':
+                inferred = backend.infer_record_state(record)
+                if inferred:
+                    for k_inf, v_inf in inferred.items():
+                        if not k_inf.startswith('_') and record.get(k_inf) in (None, '', 'unknown'):
+                            record[k_inf] = v_inf
+            if record['group'] == 'review':
+                diag = backend.review_diagnostics(record)
+                if diag:
+                    record['review_reason'] = diag['reason']
+                    record['review_prompt'] = diag['prompt']
+                    tpl_key = (backend.normalize(record.get('course')), backend.normalize(record.get('title')), diag['reason'])
+                    primary = seen_review_templates.get(tpl_key)
+                    if primary is not None:
+                        primary.setdefault('merged_review_keys', []).append(key)
+                        continue
+                    seen_review_templates[tpl_key] = record
             if record['group'] == 'history':
                 record = retention.summary(record)
             record['auth_platform'] = retention.platform(record)
@@ -442,7 +515,7 @@ def workspace_snapshot():
                 record['review_attachments'] = list(info.get('review_attachments') or [])
                 record['child_tasks'] = list(info.get('child_reports') or [])
                 record['instructions_source'] = info.get('instructions_source')
-                if str(info.get('status_code')) == '5':
+                if str(info.get('status_code')) == '5' and not record.get('submission_note'):
                     record['submission_note'] = '待重做'
             records.append(record)
     return {'assignments': records, 'record_aliases': state.get('record_aliases', {}),
@@ -464,10 +537,12 @@ def attachment_path(info):
     name = saved.name
     if not info.get('id') or Path(name).stem != info['id']:
         raise ValueError('附件标识不正确')
-    path = (UPLOAD_DIR / name).resolve()
-    if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
-        raise ValueError('附件不可用')
-    return path
+    for base in (_upload_dir(), Path(backend.runtime.DATA_DIR) / 'answer_attachments'):
+        root = base.resolve()
+        path = (root / name).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            return path
+    raise ValueError('附件不可用')
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "HomeworkLocal/2"
@@ -546,6 +621,21 @@ class Handler(BaseHTTPRequestHandler):
                 path = attachment_path(match)
                 name = urllib.parse.quote(match.get("name", "answer"), safe="")
                 self.send(200, path.read_bytes(), "application/octet-stream", {"Content-Disposition": f"attachment; filename*=UTF-8''{name}"})
+            elif url.path == "/api/doc":
+                doc_id = query.get("id", [""])[0]
+                docs_dir = Path(backend.CONTENT_DIR) / "docs"
+                path = homework_docs.resolve_cached_doc(doc_id, docs_dir)
+                if path is None:
+                    raise ValueError("文档不存在或路径无效")
+                doc_mimes = {
+                    ".pdf": "application/pdf",
+                    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                }
+                mime = doc_mimes.get(path.suffix.lower(), "application/octet-stream")
+                disp = "attachment" if (query.get("download", [""])[0] == "1" or path.suffix.lower() != ".pdf") else "inline"
+                quoted_name = urllib.parse.quote(path.name, safe="")
+                self.send(200, path.read_bytes(), mime, {"Content-Disposition": f"{disp}; filename*=UTF-8''{quoted_name}"})
             else:
                 self.send(404, {"error": "页面不存在"})
         except Exception as exc:
@@ -560,10 +650,9 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 raise ValueError("请求内容大小不正确") from None
-            limit = 30 * 1024 * 1024 if url.path == "/api/upload" else 2 * 1024 * 1024
+            limit = 50 * 1024 * 1024 if url.path == "/api/upload" else 2 * 1024 * 1024
             if length <= 0 or length > limit:
-                raise ValueError("文件不能超过 30 MB" if url.path == "/api/upload" else "请求内容大小不正确")
-            raw = self.rfile.read(length)
+                raise ValueError("文件不能超过 50 MB" if url.path == "/api/upload" else "请求内容大小不正确")
             if url.path == "/api/upload":
                 query = urllib.parse.parse_qs(url.query)
                 key, qid = canonical_key(query.get("key", [""])[0]), query.get("qid", [""])[0]
@@ -571,16 +660,30 @@ class Handler(BaseHTTPRequestHandler):
                     record = assignment(key)
                     if backend.record_group(record) == 'history':
                         raise ValueError('历史作业仅保留基本信息，不再保存答案')
-                    if not any(str(q["id"]) == qid for q in record.get("questions", [])):
+                    question = next((q for q in record.get("questions", []) if str(q.get("id")) == qid), None)
+                    if question is None:
                         raise ValueError("题目不存在，请重新打开该作业")
+                    lab_field = question.get("lab_field") if isinstance(question, dict) else None
+                    if isinstance(lab_field, dict) and lab_field.get("max_bytes"):
+                        max_bytes = min(int(lab_field["max_bytes"]), 50 * 1024 * 1024)
+                        if length >= max_bytes:
+                            raise ValueError(f"文件必须小于 {max_bytes // (1024 * 1024)} MB")
+                    elif length > 30 * 1024 * 1024:
+                        raise ValueError("文件不能超过 30 MB")
+                raw = self.rfile.read(length)
+                with backend.STATE_LOCK:
+                    assignment(key)
                     raw_name = (query.get("name", ["answer"])[0] or "").strip() or "answer"
                     name = Path(raw_name).name[:180] or "answer"
-                    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                    upload_dir = _upload_dir()
+                    upload_dir.mkdir(parents=True, exist_ok=True)
                     file_id = secrets.token_hex(16)
-                    path = UPLOAD_DIR / (file_id + Path(name).suffix[:16])
+                    path = upload_dir / (file_id + Path(name).suffix[:16])
                     path.write_bytes(raw)
-                self.send(200, {"id": file_id, "name": name, "path": path.relative_to(APP_DIR).as_posix(), "size": length})
+                rel_path = path.relative_to(APP_DIR).as_posix() if path.is_relative_to(APP_DIR) else path.as_posix()
+                self.send(200, {"id": file_id, "name": name, "path": rel_path, "size": length})
                 return
+            raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -611,11 +714,22 @@ class Handler(BaseHTTPRequestHandler):
                     saved = backend.save_draft(key, draft)
                 self.send(200, saved)
             elif url.path == "/api/assignment-settings":
-                key = canonical_key(payload.get("key"))
+                raw_keys = payload.get("keys")
+                if isinstance(raw_keys, list) and raw_keys:
+                    keys = list(dict.fromkeys(canonical_key(k) for k in raw_keys if k))
+                else:
+                    keys = [canonical_key(payload.get("key"))]
                 # Serialize with the crawler so it cannot restore purged content.
                 with backend.browser_operation():
-                    assignment(key)
-                    result = backend.set_local_override(key, payload.get('completed'), payload.get('deadline'))
+                    result = {}
+                    for k in keys:
+                        assignment(k)
+                        result = backend.set_local_override(
+                            k,
+                            payload.get('completed'),
+                            payload.get('deadline'),
+                            resolution=payload.get('resolution'),
+                        )
                     retention.cleanup_history()
                 self.send(200, result)
             elif url.path == "/api/action":
@@ -630,7 +744,13 @@ class Handler(BaseHTTPRequestHandler):
                     has_alias = 'alias' in payload and raw_alias is not None
                     if has_alias and not isinstance(raw_alias, str):
                         raise ValueError('备注名格式不正确')
-                    if payload.get('saved') is True:
+                    if payload.get('window') is True:
+                        # The account name picks (or creates) the local data space;
+                        # the password is typed on the website itself.
+                        if not isinstance(username, str) or not username.strip():
+                            raise ValueError('请先填写账号，再在浏览器窗口中登录')
+                        credentials = {'window': True, 'username': username.strip()}
+                    elif payload.get('saved') is True:
                         uname = username.strip() if isinstance(username, str) else ''
                         saved_ok = (
                             homework_accounts.has_saved_credentials(username=uname)
@@ -858,10 +978,9 @@ def auth_watch_loop():
             except homework_auth.BrowserUnavailable:
                 delay = 5
             except Exception:
-                delay = 5
-                with AUTH_LOCK:
-                    if AUTH['state'] == 'checking':
-                        AUTH['state'] = 'login_required'
+                # Network trouble, not a logout: keep the state, retry soon.
+                delay = 30
+                _keep_auth_after_network_error()
         else:
             delay = 5
         if STOP.wait(delay):

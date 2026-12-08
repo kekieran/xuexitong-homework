@@ -292,6 +292,8 @@ def apply_active_paths(acct_id: str | None = None, *, base_dir: Path | str | Non
                 auth = None
         if auth is not None:
             auth.CREDENTIAL_FILE = acct_dir / 'login_credentials.bin'
+            if hasattr(auth, 'reset_auth_state'):
+                auth.reset_auth_state()
             auth._AUTO_FAILED = False
             if hasattr(auth, '_PREFLIGHT_PAGES') and isinstance(auth._PREFLIGHT_PAGES, dict):
                 auth._PREFLIGHT_PAGES.clear()
@@ -305,10 +307,11 @@ def apply_active_paths(acct_id: str | None = None, *, base_dir: Path | str | Non
         if school is not None:
             school.SCHOOL_FILE = acct_dir / 'school_config.json'
 
-        app = sys.modules.get('homework_app')
-        if app is not None:
-            app.DATA_DIR = acct_dir
-            app.UPLOAD_DIR = upload_dir
+        for mod_name in ('homework_app', '__main__'):
+            app = sys.modules.get(mod_name)
+            if app is not None and hasattr(app, 'UPLOAD_DIR') and hasattr(app, 'DATA_DIR'):
+                app.DATA_DIR = acct_dir
+                app.UPLOAD_DIR = upload_dir
 
         return acct_dir
 
@@ -717,6 +720,19 @@ def has_saved_credentials(username: str | None = None, account_id: str | None = 
             return False
         acct_dir = _validated_account_dir(registry['accounts'][target_id]['dir_name'], root_dir)
         return (acct_dir / 'login_credentials.bin').is_file()
+
+
+def active_uid(*, base_dir: Path | str | None = None) -> str:
+    """The platform UID already confirmed for the active account, or ''."""
+    if not is_isolated():
+        return ''
+    with _LOCK:
+        root_dir = base_data_dir(base_dir)
+        if not accounts_file(root_dir).exists():
+            return ''
+        registry = _read_registry(root_dir)
+        meta = registry['accounts'].get(registry.get('active_id')) or {}
+        return _normalize_uid(meta.get('uid'))
 
 
 def switch_account(target_id: str, *, base_dir: Path | str | None = None) -> dict:

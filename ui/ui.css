@@ -225,6 +225,9 @@ a:hover{color:var(--clay-deep)}
 .banner-text{flex:1;min-width:0}
 .banner-text strong{font-weight:600;margin-right:6px}
 .banner-text span{color:inherit;opacity:.85}
+.warn-groups{margin:8px 0 2px;padding-left:18px}
+.warn-groups li{margin:6px 0;line-height:1.5}
+.warn-groups .warn-hint{display:block;font-size:12.5px;opacity:.8}
 .banner-actions{display:flex;gap:6px;flex-shrink:0}
 .banner-meta{flex-shrink:0;padding-right:4px;font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
 .banner.warn{--b-fg:#6b470b;--b-line:var(--warn-line);--b-chip:#f5e3bd;--b-chip-fg:var(--warn);background:var(--warn-soft)}
@@ -525,6 +528,8 @@ dialog::backdrop{background:rgba(31,30,29,.3);backdrop-filter:blur(2px)}
 .pw-toggle{position:absolute;right:4px;top:50%;transform:translateY(-50%)}
 .form-hint{display:flex;gap:8px;margin-top:14px;padding:9px 12px;border-radius:var(--r-sm);background:var(--sunken);font-size:12.5px;color:var(--muted)}
 .form-hint .icon{margin-top:2px}
+.login-alt{display:block;margin:10px auto 0;color:var(--muted);font-size:12.5px}
+.login-alt:hover:not(:disabled){color:var(--text)}
 .form-error,.settings-error:not(:empty){margin-top:12px;padding:9px 12px 9px 14px;border:1px solid var(--danger-line);border-left:3px solid var(--danger);border-radius:var(--r-sm);background:var(--danger-soft);color:#7d241c;font-size:13px;line-height:1.55;overflow-wrap:anywhere;animation:rise .2s var(--ease)}
 .settings-error:empty{display:none}
 .live{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:var(--text-2);padding:10px 12px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line)}
@@ -1436,4 +1441,72 @@ dialog.sheet.closing{animation:sheet-out .2s var(--in) both}
 
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}
+
+/* ---------- 刷新：全部刷新 = 全局骨架；单作业刷新 = 题目骨架回填 ---------- */
+@keyframes sk-shimmer{from{background-position:100% 0}to{background-position:-200% 0}}
+@keyframes sk-develop{from{filter:blur(4px);opacity:.3;transform:scale(.985)}to{filter:none;opacity:1;transform:none}}
+@keyframes sk-link{0%{box-shadow:0 0 0 0 rgba(201,100,66,.42)}100%{box-shadow:0 0 0 7px rgba(201,100,66,0)}}
+@keyframes rf-mb{0%{transform:scaleX(.2)}50%{transform:scaleX(1);background:var(--clay)}100%{transform:scaleX(1)}}
+@keyframes rr-in{from{opacity:0;transform:translateY(14px) scale(.985)}to{opacity:1;transform:none}}
+
+/* 刷新按钮：图标换成正在搭建的迷你骨架 */
+#refresh.is-busy .rf-fill{opacity:0}
+.rf-mbars{display:flex;flex-direction:column;justify-content:center;gap:2px;width:15px;height:16px}
+.rf-mbars i{display:block;height:3px;border-radius:2px;background:var(--clay-ring);transform-origin:left center;animation:rf-mb 1.2s var(--ease) infinite}
+.rf-mbars i:nth-child(2){width:75%;animation-delay:.15s}
+.rf-mbars i:nth-child(3){width:50%;animation-delay:.3s}
+
+/* 全部刷新进行中：所有会被刷新的数据变骨架 */
+.rf-global .tab-count,
+.rf-global .list-section,
+.rf-global .assignment-list .item:not(.sk-rv) .item-title,
+.rf-global .assignment-list .item:not(.sk-rv) .item-sub,
+.rf-global .assignment-list .item:not(.sk-rv) .item-foot>*,
+.rf-global:not(.rf-cur-rv) #detail .hero .fact,
+.rf-global:not(.rf-cur-rv) #detail .deadline-strip,
+.rf-global #detail .overview-metric strong,
+.rf-global #detail .progress-meta b,
+.rf-global #detail .state-chips .n,
+.rf-global #detail .up-item .up-main>*,
+.rf-global #detail .up-item .up-side>*{
+  color:transparent!important;border-color:transparent!important;box-shadow:none!important;text-shadow:none!important;border-radius:6px;
+  background:linear-gradient(90deg,var(--line) 25%,#f6f3ec 45%,var(--line) 65%)!important;background-size:300% 100%!important;
+  animation:sk-shimmer 1.25s linear infinite!important}
+.rf-global .assignment-list .item:not(.sk-rv) .item-title{width:62%}
+.rf-global .assignment-list .item:not(.sk-rv) .item-sub{width:88%}
+.rf-global .assignment-list .item:not(.sk-rv) :is(.item-title,.item-sub,.item-foot) :is(svg,.new-badge,i,b),
+.rf-global .list-section svg,
+.rf-global:not(.rf-cur-rv) #detail :is(.hero .fact,.deadline-strip) :is(svg,strong,span),
+.rf-global #detail .up-item :is(.up-main,.up-side) svg{visibility:hidden}
+/* 题目不受全部刷新影响：只变淡，并在作业信息旁说明 */
+.rf-global #detail .question{opacity:.55;filter:saturate(.4);transition:opacity .3s,filter .3s}
+.rf-global #detail .column:has(.question) .facts .fact-meta{display:none}
+.rf-global #detail .column:has(.question) .facts::after{content:"题目不受全部刷新影响";margin-left:auto;font-size:12px;color:var(--faint)}
+/* 当前作业所在课程核对完：列表行与详情信息同时显影并一起闪一下 */
+.assignment-list .item.sk-dev :is(.item-title,.item-sub,.item-foot){animation:sk-develop .5s cubic-bezier(.16,1,.3,1) both}
+.assignment-list .item.sk-link{animation:sk-link .7s ease-out 2}
+.rf-global.rf-cur-rv #detail :is(.hero .fact,.deadline-strip){animation:sk-develop .5s cubic-bezier(.16,1,.3,1) both,sk-link .7s ease-out .15s 2}
+/* 刷新结束：其余骨架一起显影 */
+.rf-ending .tab-count,
+.rf-ending .list-section,
+.rf-ending:not(.rf-cur-rv) #detail :is(.hero .fact,.deadline-strip),
+.rf-ending #detail :is(.overview-metric strong,.progress-meta b,.state-chips .n,.up-item .up-main>*,.up-item .up-side>*){animation:sk-develop .5s cubic-bezier(.16,1,.3,1) both}
+
+/* 单作业刷新：题目保留位置、内容变骨架，读取完成后自上而下回填 */
+#detail.is-rereading .question .q-head>.q-num,
+#detail.is-rereading .question .q-head>.q-type,
+#detail.is-rereading .question .q-body{
+  color:transparent!important;border-color:transparent!important;box-shadow:none!important;border-radius:6px;
+  background:linear-gradient(90deg,var(--line) 25%,#f6f3ec 45%,var(--line) 65%)!important;background-size:300% 100%!important;
+  animation:sk-shimmer 1.25s linear infinite!important}
+#detail.is-rereading .question .q-body{min-height:38px;max-height:180px;overflow:hidden;
+  -webkit-mask-image:repeating-linear-gradient(180deg,#000 0 14px,transparent 14px 24px);mask-image:repeating-linear-gradient(180deg,#000 0 14px,transparent 14px 24px)}
+#detail.is-rereading .question .q-body *,
+#detail.is-rereading .question .q-state{visibility:hidden}
+#detail.is-rereading .question>:not(.q-head):not(.q-body){opacity:.35;filter:saturate(.3);pointer-events:none;transition:opacity .25s,filter .25s}
+.question.rr-in{animation:rr-in .5s var(--spring) both;animation-delay:calc(var(--qi,0)*70ms)}
+
+@media (prefers-reduced-motion:reduce){
+  .rf-global *,.rf-ending *,#detail.is-rereading *,.rf-mbars i,.question.rr-in{animation:none!important}
 }

@@ -5,6 +5,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
+import random
+import threading
 import time
 from urllib.parse import quote, urlsplit
 
@@ -21,10 +23,148 @@ SITES = {'chaoxing': engine.NOTICE_URL, 'school': SCHOOL_URL}
 LOGIN_URLS = dict(SITES, school='https://passport.istudy.szpu.edu.cn/login?fid=1860&refer=' + quote(SCHOOL_URL, safe=''))
 SITE_LABELS = {'chaoxing': '学习通', 'school': '学校站点'}
 CREDENTIAL_FILE = engine.runtime.DATA_DIR / 'login_credentials.bin'
+# Legacy compatibility attribute: never set to True by production code;
+# per-site recovery is governed by the _SITE_STATES state machine below.
 _AUTO_FAILED = False
 _DEFAULT_SITES = dict(SITES)
 _DEFAULT_LOGIN_URLS = dict(LOGIN_URLS)
 _PREFLIGHT_PAGES = {}
+
+STATE_OK = 'OK'
+STATE_EXPIRED = 'EXPIRED'
+STATE_AUTH_REJECTED = 'AUTH_REJECTED'
+STATE_CHALLENGE_REQUIRED = 'CHALLENGE_REQUIRED'
+STATE_RATE_LIMITED = 'RATE_LIMITED'
+# The site could not be reached from this network (connection refused/closed,
+# DNS failure, page timeout). Retried after a cooldown; while Chaoxing itself
+# works the account still counts as signed in so homework keeps syncing.
+STATE_UNREACHABLE = 'UNREACHABLE'
+_RATE_LIMIT_BACKOFFS = (30.0, 120.0, 600.0)
+_UNREACHABLE_COOLDOWN = 600.0
+# Chaoxing pages regularly take 10-30 s to load on slow links; shorter limits
+# turned a slow network into a hard "login page cannot open" failure.
+LOGIN_PAGE_TIMEOUT_MS = 30000
+LOGIN_CONFIRM_SECONDS = 45
+PROBE_TIMEOUT_MS = 12000
+WINDOW_LOGIN_TIMEOUT = 300
+_AUTH_STATE_LOCK = threading.RLock()
+_SITE_STATES: dict[str, dict] = {}
+
+
+def _new_site_state() -> dict:
+    return {'state': STATE_OK, 'rate_limit_level': 0, 'cooldown_until': 0.0, 'last_error': ''}
+
+
+def get_site_states() -> dict[str, dict]:
+    with _AUTH_STATE_LOCK:
+        return {name: dict(_SITE_STATES.get(name) or _new_site_state()) for name in SITES}
+
+
+def reset_auth_state(platform: str | None = None) -> None:
+    global _AUTO_FAILED
+    with _AUTH_STATE_LOCK:
+        _AUTO_FAILED = False
+        if platform is None:
+            _SITE_STATES.clear()
+        else:
+            _SITE_STATES[platform] = _new_site_state()
+
+
+def can_attempt_restore(platform: str, *, force_restore: bool = False, now: float | None = None) -> bool:
+    if force_restore:
+        return True
+    if _AUTO_FAILED:
+        return False
+    now = time.monotonic() if now is None else now
+    with _AUTH_STATE_LOCK:
+        entry = _SITE_STATES.get(platform)
+        if not entry:
+            return True
+        st = entry.get('state', STATE_OK)
+        if st in (STATE_AUTH_REJECTED, STATE_CHALLENGE_REQUIRED):
+            return False
+        if st in (STATE_RATE_LIMITED, STATE_UNREACHABLE):
+            return now >= float(entry.get('cooldown_until') or 0.0)
+        return True
+
+
+def is_unreachable(platform: str) -> bool:
+    with _AUTH_STATE_LOCK:
+        entry = _SITE_STATES.get(platform) or {}
+        return entry.get('state') == STATE_UNREACHABLE
+
+
+def summarize(sites: dict) -> dict:
+    """Overall login result. A secondary site that is merely unreachable from
+    this network does not block the account while Chaoxing itself works."""
+    sites = dict(sites)
+    unreachable = [name for name, ok in sites.items() if not ok and is_unreachable(name)]
+    logged_in = all(sites.values()) or bool(
+        sites.get('chaoxing') and all(ok or name in unreachable for name, ok in sites.items())
+    )
+    return {'logged_in': logged_in, 'sites': sites, 'unreachable': unreachable}
+
+
+class SiteUnreachable(RuntimeError):
+    """The site could not be reached; not a problem with the account."""
+
+
+def describe_page_error(exc: Exception, label: str) -> RuntimeError:
+    """Turn a browser navigation error into a fixed, actionable message."""
+    text = str(exc or '')
+    if any(code in text for code in ('ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_RESET', 'ERR_CONNECTION_REFUSED',
+                                     'ERR_SSL_PROTOCOL_ERROR', 'ERR_CONNECTION_TIMED_OUT', 'ERR_ADDRESS_UNREACHABLE')):
+        return SiteUnreachable(f'{label}拒绝了连接，当前网络可能无法访问该站点')
+    if 'ERR_NAME_NOT_RESOLVED' in text:
+        return SiteUnreachable(f'{label}的地址无法解析，当前网络可能无法访问该站点')
+    if 'ERR_INTERNET_DISCONNECTED' in text:
+        return RuntimeError('网络未连接，请联网后重试')
+    if 'Timeout' in text or 'ERR_TIMED_OUT' in text:
+        return SiteUnreachable(f'{label}登录页打开超时，当前网络较慢')
+    return RuntimeError(f'{label}登录页面无法打开，请检查网络后重试')
+
+
+def _classify_auth_failure(exc: Exception) -> str:
+    if isinstance(exc, SiteUnreachable):
+        return STATE_UNREACHABLE
+    if isinstance(exc, http_pool.RateLimitedError):
+        return STATE_RATE_LIMITED
+    if isinstance(exc, http_pool.ChallengeRequiredError):
+        return STATE_CHALLENGE_REQUIRED
+    msg = str(exc or '')
+    if any(w in msg for w in ('账号或密码未通过验证', '保存的登录信息已失效', '密码', '用户名')):
+        return STATE_AUTH_REJECTED
+    if any(w in msg for w in ('滑块', '验证', '安全校验', 'captcha')):
+        return STATE_CHALLENGE_REQUIRED
+    if any(w in msg for w in ('过于频繁', '尝试过于频繁', '429', '503', '锁定')):
+        return STATE_RATE_LIMITED
+    return STATE_EXPIRED
+
+
+def _record_site_success(platform: str) -> None:
+    with _AUTH_STATE_LOCK:
+        _SITE_STATES[platform] = _new_site_state()
+
+
+def _record_site_failure(platform: str, exc: Exception, *, now: float | None = None) -> str:
+    kind = _classify_auth_failure(exc)
+    now = time.monotonic() if now is None else now
+    with _AUTH_STATE_LOCK:
+        entry = dict(_SITE_STATES.get(platform) or _new_site_state())
+        entry['state'] = kind
+        entry['last_error'] = str(exc or '')[:180]
+        if kind == STATE_RATE_LIMITED:
+            lvl = int(entry.get('rate_limit_level') or 0)
+            base = _RATE_LIMIT_BACKOFFS[min(lvl, len(_RATE_LIMIT_BACKOFFS) - 1)]
+            jitter = random.uniform(0.0, base * 0.15)
+            entry['rate_limit_level'] = lvl + 1
+            entry['cooldown_until'] = now + base + jitter
+        elif kind == STATE_UNREACHABLE:
+            entry['cooldown_until'] = now + _UNREACHABLE_COOLDOWN
+        else:
+            entry['cooldown_until'] = 0.0
+        _SITE_STATES[platform] = entry
+    return kind
 
 
 class BrowserUnavailable(RuntimeError):
@@ -173,12 +313,12 @@ def _start_fanya_page(context, passport_origin: str, fid: str, refer: str, usern
                             if (--pending === 0) done({status: false, error: String(lastErr)});
                         });
                     };
-                    attach(sendOne(12000));
+                    attach(sendOne(25000));
                     hedgeTimer = setTimeout(() => {
                         if (settled) return;
                         pending += 1;
-                        attach(sendOne(7500));
-                    }, 4500);
+                        attach(sendOne(20000));
+                    }, 8000);
                 });
             }""",
             {'fid': str(fid or '-1'), 'uname': uname_enc, 'password': pwd_enc, 'refer': quote(refer, safe='')},
@@ -216,6 +356,11 @@ def _finish_fanya_page(page, label: str, progress) -> bool:
         if any(word in raw for word in ('频繁', '次数', '锁定')):
             raise RuntimeError(f'{label}：登录尝试过于频繁，请稍后再试')
     return False
+
+
+def _skippable(platform: str, exc: Exception, sites: dict) -> bool:
+    """A secondary site that cannot be reached is skipped once Chaoxing works."""
+    return platform != 'chaoxing' and isinstance(exc, SiteUnreachable) and bool(sites.get('chaoxing'))
 
 
 def _protect(data: bytes, decrypt=False) -> bytes:
@@ -276,13 +421,13 @@ def credential_info():
         return {'saved': False, 'username': ''}
 
 
-def probe(context, platform: str, *, timeout=12000) -> bool:
+def probe(context, platform: str, *, timeout=PROBE_TIMEOUT_MS) -> bool:
     if platform == 'school' and not _custom_sites() and school.is_chaoxing_only():
         return probe(context, 'chaoxing', timeout=timeout)
     site_url = _site_url(platform)
     response = None
     use_fast = not _custom_sites() and _is_playwright_context(context)
-    req_timeout = min(timeout, 5000) if use_fast else timeout
+    req_timeout = min(timeout, 10000) if use_fast else timeout
     try:
         response = context.request.get(site_url, timeout=req_timeout)
         if response.status >= 400:
@@ -305,7 +450,7 @@ def probe(context, platform: str, *, timeout=12000) -> bool:
                     if route.request.resource_type in ('image', 'media', 'font', 'stylesheet', 'script')
                     else route.continue_(),
                 )
-                page.goto(site_url, wait_until='domcontentloaded', timeout=min(timeout, 6000))
+                page.goto(site_url, wait_until='domcontentloaded', timeout=timeout)
                 markup = page.content()
                 return bool(markup.strip()) and urlsplit(page.url).hostname == urlsplit(site_url).hostname and not engine.dom.is_login(markup, page.url)
             except Exception:
@@ -316,7 +461,7 @@ def probe(context, platform: str, *, timeout=12000) -> bool:
                         page.close()
                 except Exception:
                     pass
-        raise RuntimeError('暂时无法核对登录状态，请检查网络后重试') from None
+        raise SiteUnreachable(f'暂时无法连接{SITE_LABELS.get(platform, platform)}，请检查网络后重试') from None
     finally:
         engine.lab.dispose_response(response)
 
@@ -435,27 +580,38 @@ def _submit(context, platform, username, password, progress=None):
         except Exception:
             pass
     try:
-        page.goto(login_url, wait_until='domcontentloaded', timeout=10000)
-    except Exception:
-        page.close()
-        raise RuntimeError('后台登录页面无法打开，请检查网络后重试') from None
+        page.goto(login_url, wait_until='commit', timeout=LOGIN_PAGE_TIMEOUT_MS)
+        page.locator('#phone, input[type="password"]').first.wait_for(state='visible', timeout=LOGIN_PAGE_TIMEOUT_MS)
+    except Exception as exc:
+        failure = describe_page_error(exc, label)
+        try:
+            # A form that never shows may still mean we are already signed in.
+            if not page.is_closed() and probe(context, platform, timeout=8000):
+                page.close()
+                progress(f'{label}登录已确认')
+                return
+        except RuntimeError:
+            pass
+        if not page.is_closed():
+            page.close()
+        raise failure from None
     try:
         try:
-            page.locator('#phone').wait_for(state='visible', timeout=6000)
+            page.locator('#phone').wait_for(state='visible', timeout=1000)
             page.locator('#phone').fill(username)
             page.locator('#pwd').fill(password)
             page.locator('#loginBtn').click(timeout=10000)
         except Exception:
             if not _fill_fallback_form(page, username, password):
                 try:
-                    if probe(context, platform, timeout=4000):
+                    if probe(context, platform, timeout=8000):
                         progress(f'{label}登录已确认')
                         return
                 except RuntimeError:
                     pass
                 raise RuntimeError('登录表单未能填写，请重新登录') from None
         progress(f'正在确认{label}登录状态')
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + LOGIN_CONFIRM_SECONDS
         next_probe = 0
         probe_succeeded = False
         verification_opened = False
@@ -474,17 +630,18 @@ def _submit(context, platform, username, password, progress=None):
                     engine.ensure_chrome(login_url, app=False)
                 except Exception:
                     pass
-            if verification_opened:
-                try:
-                    session = engine.read_json(engine.DATA_DIR / 'browser_session.json', None)
-                    if isinstance(session, dict) and session.get('cookies') and hasattr(context, 'add_cookies'):
-                        context.add_cookies(session['cookies'])
-                except Exception:
-                    pass
             if time.monotonic() < next_probe:
                 continue
+            if verification_opened:
+                # The user signs in on the visible window; carry its cookies over.
+                try:
+                    snapshot = _window_snapshot(None)
+                    if snapshot and _uid_from_cookies(snapshot[0]) and hasattr(context, 'add_cookies'):
+                        context.add_cookies(snapshot[0])
+                except Exception:
+                    pass
             try:
-                if probe(context, platform, timeout=4000):
+                if probe(context, platform, timeout=8000):
                     progress(f'{label}登录已确认')
                     return
                 probe_succeeded = True
@@ -503,9 +660,8 @@ _DEFAULT_SUBMIT = _submit
 
 
 def status(username=None, password=None, *, restore=False, force_restore=False,
-           progress=None, on_state=None, context=None):
+           progress=None, on_state=None, context=None, skip_probe=False):
     """Return only site states to callers. Plaintext never enters response data."""
-    global _AUTO_FAILED
     supplied = username is not None or password is not None
     if supplied and (not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password):
         raise ValueError('请输入账号和密码')
@@ -545,15 +701,24 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
         save_credentials(*credentials)
         if not _custom_sites():
             school.sync_account(credentials[0])
-        _AUTO_FAILED = False
-    if not credentials and restore and (force_restore or not _AUTO_FAILED):
+        reset_auth_state()
+    elif force_restore:
+        reset_auth_state()
+    if not credentials and restore and (force_restore or any(can_attempt_restore(name, force_restore=force_restore) for name in SITES)):
         try:
             credentials = load_credentials()
-        except RuntimeError:
-            _AUTO_FAILED = True
+        except RuntimeError as exc:
+            for name in SITES:
+                _record_site_failure(name, exc)
 
     def authenticate(active_context):
-        global _AUTO_FAILED
+        if skip_probe and not supplied and not force_restore:
+            sites = {name: True for name in SITES}
+            for name in sites:
+                _record_site_success(name)
+            if on_state:
+                on_state({'logged_in': True, 'sites': dict(sites)})
+            return {'logged_in': True, 'sites': sites}
         if account_changed:
             if hasattr(active_context, 'clear_cookies'):
                 try:
@@ -583,8 +748,10 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                     sc_ok, sc_err = fut_sc.result()
                 if cx_err is not None and not credentials:
                     raise cx_err
-                if sc_err is not None and not credentials:
-                    raise sc_err
+                if sc_err is not None:
+                    _record_site_failure('school', sc_err)
+                    if not credentials and not cx_ok:
+                        raise sc_err
                 sites['chaoxing'] = cx_ok
                 sites['school'] = sc_ok
             else:
@@ -610,13 +777,21 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                     else:
                         try:
                             sites[name] = probe(active_context, name)
-                        except RuntimeError:
-                            if not credentials:
+                        except RuntimeError as exc:
+                            _record_site_failure(name, exc)
+                            if not credentials and not sites.get('chaoxing'):
                                 raise
                             sites[name] = False
         if on_state:
-            on_state({'logged_in': all(sites.values()), 'sites': dict(sites)})
-        if credentials and any(not ok for ok in sites.values()):
+            on_state(summarize(sites))
+        for name, ok in sites.items():
+            if ok:
+                _record_site_success(name)
+        restored_in_round: set[str] = set()
+        if credentials and any(
+            not ok and (supplied or (name not in restored_in_round and can_attempt_restore(name, force_restore=force_restore)))
+            for name, ok in sites.items()
+        ):
             if getattr(active_context, 'is_fast_http_context', False) is True:
                 def _restore_in_browser(pw_ctx):
                     pw_sites = dict(sites)
@@ -643,12 +818,26 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                     try:
                         for platform in list(pw_sites):
                             if not pw_sites[platform]:
+                                if not supplied and (platform in restored_in_round or not can_attempt_restore(platform, force_restore=force_restore)):
+                                    continue
                                 if platform == 'school' and not _custom_sites() and school.is_chaoxing_only():
                                     pw_sites['school'] = bool(pw_sites.get('chaoxing', False))
+                                    if pw_sites['school']:
+                                        _record_site_success('school')
                                     if on_state:
-                                        on_state({'logged_in': all(pw_sites.values()), 'sites': dict(pw_sites)})
+                                        on_state(summarize(pw_sites))
                                     continue
-                                _submit(pw_ctx, platform, *credentials, progress=progress)
+                                restored_in_round.add(platform)
+                                try:
+                                    _submit(pw_ctx, platform, *credentials, progress=progress)
+                                except Exception as exc:
+                                    _record_site_failure(platform, exc)
+                                    if _skippable(platform, exc, pw_sites):
+                                        if progress:
+                                            progress(f'{exc}，先使用学习通主站')
+                                        continue
+                                    raise
+                                _record_site_success(platform)
                                 pw_sites[platform] = True
                                 if platform == 'chaoxing' and not _custom_sites():
                                     if progress:
@@ -676,7 +865,7 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                                                 except RuntimeError:
                                                     pw_sites['school'] = False
                                 if on_state:
-                                    on_state({'logged_in': all(pw_sites.values()), 'sites': dict(pw_sites)})
+                                    on_state(summarize(pw_sites))
                     finally:
                         for key in preflight_keys:
                             stale = _PREFLIGHT_PAGES.pop(key, None)
@@ -701,11 +890,11 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                                 engine.close_context(pw_ctx)
                     active_context.reload_storage_state()
                 except Exception:
-                    _AUTO_FAILED = True
                     raise
                 if all(sites.values()):
-                    _AUTO_FAILED = False
-                return {'logged_in': all(sites.values()), 'sites': sites}
+                    for name in sites:
+                        _record_site_success(name)
+                return summarize(sites)
             prev_mode = school.load_config().get('mode') if not _custom_sites() else ''
             prev_school_url = _site_url('school') if 'school' in SITES else ''
             preflight_keys = []
@@ -729,12 +918,26 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
             try:
                 for platform in list(sites):
                     if not sites[platform]:
+                        if not supplied and (platform in restored_in_round or not can_attempt_restore(platform, force_restore=force_restore)):
+                            continue
                         if platform == 'school' and not _custom_sites() and school.is_chaoxing_only():
                             sites['school'] = bool(sites.get('chaoxing', False))
+                            if sites['school']:
+                                _record_site_success('school')
                             if on_state:
-                                on_state({'logged_in': all(sites.values()), 'sites': dict(sites)})
+                                on_state(summarize(sites))
                             continue
-                        _submit(active_context, platform, *credentials, progress=progress)
+                        restored_in_round.add(platform)
+                        try:
+                            _submit(active_context, platform, *credentials, progress=progress)
+                        except Exception as exc:
+                            _record_site_failure(platform, exc)
+                            if _skippable(platform, exc, sites):
+                                if progress:
+                                    progress(f'{exc}，先使用学习通主站')
+                                continue
+                            raise
+                        _record_site_success(platform)
                         sites[platform] = True
                         if platform == 'chaoxing' and not _custom_sites():
                             if progress:
@@ -762,9 +965,8 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                                         except RuntimeError:
                                             sites['school'] = False
                         if on_state:
-                            on_state({'logged_in': all(sites.values()), 'sites': dict(sites)})
+                            on_state(summarize(sites))
             except Exception:
-                _AUTO_FAILED = True
                 raise
             finally:
                 for key in preflight_keys:
@@ -776,9 +978,12 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                         except Exception:
                             pass
             if all(sites.values()):
-                _AUTO_FAILED = False
+                for name in sites:
+                    _record_site_success(name)
         elif credentials:
-            _AUTO_FAILED = False
+            for name, ok in sites.items():
+                if ok:
+                    _record_site_success(name)
         if not _custom_sites():
             try:
                 import homework_accounts
@@ -786,7 +991,7 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                     homework_accounts.sync_active_metadata(context=active_context, username=credentials[0] if credentials else '')
             except Exception:
                 pass
-        return {'logged_in': all(sites.values()), 'sites': sites}
+        return summarize(sites)
 
     if context is None and not supplied and not restore and not _custom_sites():
         session = engine.read_json(engine.DATA_DIR / 'browser_session.json', None)
@@ -818,3 +1023,150 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
             return authenticate(active_context)
         finally:
             engine.close_context(active_context)
+
+
+# ---------------------------------------------------------------------------
+# Manual sign-in in the visible assistant browser.
+#
+# When the hidden sign-in cannot finish (slow or blocked network, captcha, QR
+# code, a changed login form), the user signs in on the real website in the
+# assistant's own browser window. Its cookies are then copied into the session
+# file the background reader uses, after the logged-in account is checked.
+# ---------------------------------------------------------------------------
+
+_LOGIN_UID_COOKIES = ('_uid', 'UID')
+
+
+def _uid_from_cookies(cookies) -> str:
+    for item in cookies or ():
+        if not isinstance(item, dict) or item.get('name') not in _LOGIN_UID_COOKIES:
+            continue
+        if 'chaoxing' not in str(item.get('domain') or '').lower():
+            continue
+        value = str(item.get('value') or '').strip()
+        if value.isdigit():
+            return value
+    return ''
+
+
+def _window_snapshot(target_id):
+    """Return (cookies, window_open) from the visible browser, or None when it is gone."""
+    with sync_playwright() as playwright:
+        try:
+            browser = engine.runtime.connect_browser_direct(playwright, engine.CHAOXING_CDP_URL, timeout=1500)
+        except Exception:
+            return None
+        if not browser.contexts:
+            return [], False
+        cookies = browser.contexts[0].cookies()
+        window_open = True
+        if target_id:
+            session = browser.new_browser_cdp_session()
+            try:
+                targets = session.send('Target.getTargets').get('targetInfos', [])
+                window_open = any(
+                    t.get('type') == 'page' and (
+                        t.get('targetId') == target_id or engine.login_page_platform(t.get('url', ''))
+                    )
+                    for t in targets
+                )
+            finally:
+                session.detach()
+        return cookies, window_open
+
+
+def _store_window_cookies(cookies) -> None:
+    """Merge the window's cookies into browser_session.json (window values win)."""
+    path = engine.DATA_DIR / 'browser_session.json'
+    try:
+        state = engine.read_json(path, None)
+    except Exception:
+        state = None
+    state = state if isinstance(state, dict) else {}
+    merged = {}
+    for item in list(state.get('cookies') or []) + list(cookies or []):
+        if isinstance(item, dict) and item.get('name'):
+            merged[(item.get('name'), item.get('domain'), item.get('path'))] = item
+    engine.write_json(path, {'cookies': list(merged.values()), 'origins': list(state.get('origins') or [])})
+
+
+class _CookieView:
+    """Minimal context stand-in so account metadata can read the window's UID."""
+
+    def __init__(self, cookies):
+        self._cookies = list(cookies or [])
+
+    def cookies(self):
+        return list(self._cookies)
+
+
+def login_in_window(*, progress=None, on_state=None, expected_uid: str = '', timeout: float = WINDOW_LOGIN_TIMEOUT):
+    """Open the real login page in a visible window and wait until the user signs in there."""
+    progress = progress or (lambda message: None)
+    reset_auth_state()
+    engine.login_mode('chaoxing')
+    progress('已打开学习通登录窗口，请在窗口中登录（可扫码或输入验证码）…')
+    deadline = time.monotonic() + timeout
+    sites = {name: False for name in SITES}
+    school_window = False
+    next_check = 0.0
+    last_cookies = []
+    missing = 0
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        snapshot = _window_snapshot(engine.LOGIN_TARGET_ID)
+        # Require two misses in a row: a window that is still being created or
+        # redirected can briefly be absent from the target list.
+        missing = missing + 1 if snapshot is None or not snapshot[1] else 0
+        if missing >= 2:
+            if snapshot is None:
+                raise RuntimeError('助手浏览器已关闭，窗口登录已取消')
+            raise RuntimeError('登录窗口已关闭，窗口登录已取消')
+        if missing:
+            continue
+        cookies = snapshot[0]
+        uid = _uid_from_cookies(cookies)
+        if not uid or time.monotonic() < next_check:
+            continue
+        if expected_uid and uid != str(expected_uid):
+            raise RuntimeError('窗口中登录的不是当前选择的账号，请换成对应账号登录')
+        next_check = time.monotonic() + 3.0
+        last_cookies = cookies
+        _store_window_cookies(cookies)
+        try:
+            result = status(restore=False)
+        except RuntimeError:
+            continue
+        sites = dict(result.get('sites') or sites)
+        if on_state:
+            on_state(summarize(sites))
+        if not sites.get('chaoxing'):
+            continue
+        if all(sites.values()):
+            break
+        if is_unreachable('school'):
+            progress('学习通已登录；学校站点当前无法访问，先使用学习通主站')
+            break
+        if not school_window:
+            school_window = True
+            progress('学习通已登录，请在窗口中继续登录学校站点…')
+            try:
+                engine.login_mode('school')
+            except Exception as exc:
+                _record_site_failure('school', SiteUnreachable(str(exc)))
+                break
+    else:
+        if not sites.get('chaoxing'):
+            raise RuntimeError('等待窗口登录超时，请重新尝试')
+        _record_site_failure('school', SiteUnreachable('学校站点登录超时'))
+    for name, ok in sites.items():
+        if ok:
+            _record_site_success(name)
+    if not _custom_sites():
+        try:
+            import homework_accounts
+            if homework_accounts.is_isolated():
+                homework_accounts.sync_active_metadata(context=_CookieView(last_cookies))
+        except Exception:
+            pass
+    return summarize(sites)

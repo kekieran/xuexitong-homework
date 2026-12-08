@@ -6,9 +6,12 @@ public course.js getCourseList(); no course or report write route is used.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
 import re
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import homework_docs as docs
 import homework_dom as dom
 import homework_http as http_pool
 from homework_lab import dispose_response
@@ -261,3 +264,209 @@ def discover_courses(context):
     if pending:
         warnings.append(LIMIT_WARNING)
     return list(targets.values()), list(dict.fromkeys(warnings))
+
+
+_DEFAULT_DISCOVER_COURSES = discover_courses
+
+
+_GENERIC_MATERIAL_WORDS = frozenset({
+    '实验', '报告', '物理', '大学', '基础', '综合', '设计', '预习', '指导', '指导书',
+    '讲义', '课件', '教材', '课程', '作业', '任务', '项目', '模板', '附件', '资料',
+    '测定', '测量', '研究', '分析', '验证', '探究', '原理', '方法', '操作', '步骤',
+})
+
+
+def _extract_core_keywords(title: str) -> set[str]:
+    """Extract domain-specific keywords after stripping generic academic words."""
+    text = re.sub(r'\.[a-z0-9]{2,5}$', '', str(title or '').strip(), flags=re.I)
+    text = re.sub(r'[（(【\[][^）)】\]]*[）)】\]]', ' ', text)
+    text = re.sub(r'^(?:实验|项目|第)[一二三四五六七八九十百0-9]+[章节次课]?\s*[:：.\-、]?\s*', '', text)
+    tokens = re.findall(r'[A-Za-z0-9]{2,}|[\u4e00-\u9fff]{2,}', text)
+    core: set[str] = set()
+    for tok in tokens:
+        cleaned = tok
+        for gw in sorted(_GENERIC_MATERIAL_WORDS, key=len, reverse=True):
+            cleaned = cleaned.replace(gw, ' ')
+        for part in cleaned.split():
+            part = part.strip()
+            if len(part) >= 2 and part not in _GENERIC_MATERIAL_WORDS:
+                core.add(part.lower())
+    return core
+
+
+def _score_material_match(report_title: str, report_section_id: str, candidate: dict) -> tuple[bool, int, str]:
+    """Return (matched, score, reason). Reject generic-word-only matches."""
+    cand_section = str(candidate.get('section_id') or '').strip()
+    if report_section_id and cand_section and report_section_id == cand_section:
+        return True, 100, 'section_id_exact'
+    report_kw = _extract_core_keywords(report_title)
+    cand_kw = _extract_core_keywords(candidate.get('title') or '')
+    if not report_kw or not cand_kw:
+        return False, 0, ''
+    # Direct full-keyword containment or strong multi-char overlap.
+    exact_overlap = report_kw & cand_kw
+    if exact_overlap:
+        return True, 60 + 10 * len(exact_overlap), 'core_keyword_exact'
+    # Check if one specific keyword (>= 3 chars) is a substring of the other's specific keyword.
+    sub_hits = 0
+    for rk in report_kw:
+        if len(rk) < 3:
+            continue
+        for ck in cand_kw:
+            if len(ck) >= 3 and (rk in ck or ck in rk):
+                sub_hits += 1
+    if sub_hits > 0:
+        return True, 45 + 5 * sub_hits, 'core_keyword_substring'
+    return False, 0, ''
+
+
+def _fetch_text_quiet(context, url: str) -> str:
+    if not hasattr(context, 'request') or not url:
+        return ''
+    resp = None
+    try:
+        resp = context.request.get(url, timeout=10000, max_redirects=2, fail_on_status_code=False)
+        if resp.status == 200:
+            body = resp.body()
+            if len(body) <= 2_000_000:
+                return body.decode('utf-8', errors='replace')
+    except Exception:
+        return ''
+    finally:
+        dispose_response(resp)
+    return ''
+
+
+def _resolve_ananas_object(context, origin: str, object_id: str) -> dict:
+    if not object_id or not re.fullmatch(r'[A-Za-z0-9]{8,64}', object_id):
+        return {}
+    raw = _fetch_text_quiet(context, f'{origin}/ananas/status/{object_id}')
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        'pdf_url': str(data.get('pdf') or data.get('download') or ''),
+        'download_url': str(data.get('download') or data.get('http') or data.get('pdf') or ''),
+        'filename': str(data.get('filename') or ''),
+    }
+
+
+def match_course_materials(context, record: dict, *, docs_dir: Path | None = None) -> dict:
+    """Non-blocking cross-module lookup of course chapters & materials for a lab report."""
+    lab_info = record.get('lab_report') or {}
+    origin = str(lab_info.get('origin') or ORIGIN).rstrip('/')
+    course_id = str(lab_info.get('course_id') or '').strip()
+    section_id = str(lab_info.get('section_id') or lab_info.get('mooc_course_section_id') or '').strip()
+    report_title = str(record.get('title') or '')
+    checked_paths: list[str] = []
+    candidates: list[dict] = []
+
+    if not course_id or not origin or not hasattr(context, 'request'):
+        return {
+            'primary_material': None,
+            'course_materials': [],
+            'checked_paths': ['实验报告详情接口', '表单预填接口'],
+        }
+
+    # 1. Check course chapters / knowledge cards
+    cards_url = f'{origin}/mooc-ans/knowledge/cards?courseid={course_id}'
+    checked_paths.append('课程章节 knowledge/cards')
+    cards_html = _fetch_text_quiet(context, cards_url)
+    if cards_html:
+        root = dom.parse(cards_html)
+        for node in root.all('a', attr='href') + root.all(attr='data-objectid'):
+            href = node.attrs.get('href') or ''
+            obj_id = node.attrs.get('data-objectid') or ''
+            sec = node.attrs.get('data-sectionid') or node.attrs.get('sectionid') or ''
+            title = node.attrs.get('title') or dom.clean_text(node)
+            if not title:
+                continue
+            if obj_id or re.search(r'\.(?:pdf|docx?|pptx?)(?:\?|$)', href, re.I):
+                candidates.append({
+                    'title': title,
+                    'section_id': sec,
+                    'object_id': obj_id,
+                    'url': urljoin(origin, href) if href else '',
+                    'source': 'knowledge/cards',
+                })
+
+    # 2. Check course data / materials
+    data_url = f'{origin}/mooc-ans/coursedata?courseId={course_id}&type=1'
+    checked_paths.append('课程资料 coursedata')
+    data_html = _fetch_text_quiet(context, data_url)
+    if data_html:
+        root = dom.parse(data_html)
+        for node in root.all('li') + root.all('tr'):
+            anchor = node.first('a', attr='href')
+            obj_id = node.attrs.get('data-objectid') or (anchor.attrs.get('data-objectid') if anchor else '') or ''
+            href = anchor.attrs.get('href') if anchor else ''
+            title = (anchor.attrs.get('title') if anchor else '') or dom.clean_text(anchor or node)
+            if not title or len(title) > 120:
+                continue
+            if obj_id or (href and re.search(r'\.(?:pdf|docx?|pptx?)(?:\?|$)|download', href, re.I)):
+                candidates.append({
+                    'title': title,
+                    'section_id': node.attrs.get('data-sectionid') or '',
+                    'object_id': obj_id,
+                    'url': urljoin(origin, href) if href else '',
+                    'source': 'coursedata',
+                })
+
+    # Deduplicate candidates and score against report_title / section_id
+    best_match = None
+    best_score = 0
+    other_materials: list[dict] = []
+    seen_keys: set[str] = set()
+
+    for cand in candidates:
+        key = (cand.get('object_id') or cand.get('url') or cand.get('title') or '').strip()
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        matched, score, reason = _score_material_match(report_title, section_id, cand)
+        if matched and score > best_score:
+            if best_match is not None:
+                other_materials.append(best_match)
+            best_score = score
+            best_match = dict(cand, match_reason=reason, match_score=score)
+        else:
+            other_materials.append(cand)
+
+    if best_match and best_match.get('object_id'):
+        checked_paths.append(f'ananas 预转直链 ({best_match["object_id"]})')
+        resolved = _resolve_ananas_object(context, origin, best_match['object_id'])
+        if resolved.get('pdf_url'):
+            best_match['url'] = resolved['pdf_url']
+        elif resolved.get('download_url'):
+            best_match['url'] = resolved['download_url']
+        if docs_dir is not None and best_match.get('url'):
+            resp = None
+            try:
+                resp = context.request.get(best_match['url'], timeout=12000, fail_on_status_code=False)
+                if resp.status == 200:
+                    raw = resp.body()
+                    fname = resolved.get('filename') or best_match['title'] or 'material.pdf'
+                    if Path(fname).suffix.lower() in docs.ALLOWED_DOC_EXTS:
+                        cached = docs.cache_document(raw, fname, docs_dir=docs_dir, source_url=best_match['url'])
+                        best_match['cached_doc'] = {
+                            'doc_id': cached['doc_id'],
+                            'api_url': cached['api_url'],
+                            'name': cached['name'],
+                        }
+                        if cached.get('extracted', {}).get('text'):
+                            best_match['outline'] = cached['extracted']['text'][:600]
+            except Exception:
+                pass
+            finally:
+                dispose_response(resp)
+
+    return {
+        'primary_material': best_match,
+        'course_materials': other_materials[:15],
+        'checked_paths': checked_paths,
+    }

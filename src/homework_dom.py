@@ -33,6 +33,8 @@ class Node:
         if self.tag in {'script', 'style', 'noscript'}:
             return ''
         content = ''.join(c.text() if isinstance(c, Node) else c for c in self.children)
+        if self.tag in {'td', 'th'}:
+            return content + ' '
         return content + ('\n' if self.tag in BLOCK else '')
 
 class Parser(HTMLParser):
@@ -191,20 +193,47 @@ def safe_html(node, base_url='', asset=None):
             attrs += f' {key}="{value}"'
     if node.tag == 'annotation':
         attrs += ' encoding="application/x-tex"'
+    if node.attrs.get('data-latex'):
+        attrs += f' data-latex="{html.escape(node.attrs["data-latex"], quote=True)}"'
     return f'<{node.tag}{attrs}>' + ('' if node.tag in VOID else inside + f'</{node.tag}>')
 
 # Codes above 8 include compound, matching, ordering and language exercises.
 # They must never silently become a free-text answer with the wrong encoding.
 TYPE_MAP = {'0': 'single', '1': 'multiple', '2': 'blank', '3': 'judgment', '4': 'essay', '5': 'essay', '6': 'essay', '7': 'essay', '8': 'essay'}
+SPECIAL_TYPE_MAP = {'9': 'compound', '10': 'matching', '11': 'ordering', '12': 'oral', '13': 'coding', '14': 'compound', '15': 'compound'}
 # API-facing labels shipped with each parsed question. The front end keeps its
 # own display table (ui/ui.js TYPES, preferred over q.label) - keep both in step
 # when a question type is added.
-TYPE_LABELS = {'single': '单选题', 'multiple': '多选题', 'blank': '填空题', 'judgment': '判断题', 'essay': '简答 / 论述题', 'upload': '上传题', 'unsupported': '特殊题型'}
+TYPE_LABELS = {
+    'single': '单选题', 'multiple': '多选题', 'blank': '填空题', 'judgment': '判断题',
+    'essay': '简答 / 论述题', 'upload': '上传题', 'compound': '复合题',
+    'matching': '连线题', 'ordering': '排序题', 'oral': '口语题', 'coding': '程序题',
+    'unsupported': '特殊题型',
+}
+
+_SUB_QUESTION_CLASSES = {'subQuestion', 'subTiMu', 'clozeItem', 'readingSub', 'childQuestion'}
 
 def question_nodes(root):
     candidates = [n for n in root.all() if set(n.attrs.get('class', '').split()) & {'singleQuesId', 'questionLi', 'TiMu'}]
-    # Some PC skins wrap questionLi in TiMu. Keep the innermost actual question.
-    return [n for n in candidates if not any(child in candidates for child in n.all())]
+    # Some PC skins wrap questionLi in TiMu. Keep the innermost actual question,
+    # unless the outer node explicitly wraps compound sub-questions.
+    sub_containers = {n for n in root.all() if set(n.attrs.get('class', '').split()) & _SUB_QUESTION_CLASSES}
+    result = []
+    for n in candidates:
+        inner_candidates = [child for child in n.all() if child in candidates]
+        if inner_candidates and not any(sub in n.all() for sub in sub_containers):
+            continue
+        if any(parent in sub_containers for parent in _ancestors(n)):
+            continue
+        result.append(n)
+    return result
+
+
+def _ancestors(node):
+    cur = node.parent
+    while cur is not None:
+        yield cur
+        cur = cur.parent
 
 
 def question_id(n):
@@ -224,57 +253,132 @@ def _content_fingerprint(node, base_url=''):
     links = [urljoin(base_url, x.attrs.get('href', '')) for x in node.all('a') if x.attrs.get('href')]
     return [text, media, maths, links]
 
+def _extract_options(node, kind, base_url='', asset=None):
+    options = []
+    candidates = node.all(cls='answerBg') or node.all(cls='answerList') or node.all(cls='optionCon')
+    # PC: ul.mark_letter > li; phone: div.answerList.radio / .check.
+    if not candidates:
+        for container in node.all(cls='mark_letter') + node.all(cls='stem_answer'):
+            candidates.extend(container.all('li'))
+    if not candidates and kind in {'single', 'multiple', 'judgment'}:
+        candidates = node.all('li')
+    for opt in candidates:
+        opt_text = clean_text(opt)
+        radio = next((x for x in opt.all('input') if x.attrs.get('type', '').lower() in {'radio', 'checkbox'}), None)
+        label = (radio.attrs.get('value') if radio else None) or opt.attrs.get('data') or opt.attrs.get('data-value') or ''
+        marker = opt.first(cls='num_option') or opt.first(cls='num_option_dx')
+        if not label and marker:
+            label = marker.attrs.get('data') or marker.attrs.get('data-value') or clean_text(marker)
+        prefix = re.match(r'^\s*([A-Z])\s*[.．、:：\s]', opt_text)
+        if not label and prefix:
+            label = prefix.group(1)
+        label = str(label or '').strip()
+        if kind == 'judgment' and label.lower() in {'true', 'false'}:
+            label = label.lower()
+        if not re.fullmatch(r'[A-Z]|true|false|0|1', label):
+            continue
+        if any(o['value'] == label for o in options):
+            continue
+        content = opt.first(cls='after') or opt.first(cls='answer_p') or opt.first(cls='optionContent') or opt.first(cls='qtDetail') or opt
+        options.append({'value': label, 'text': clean_text(content), 'html': safe_html(content, base_url, asset), '_fingerprint': _content_fingerprint(content, base_url)})
+    if kind == 'judgment' and not options:
+        options = [{'value': 'true', 'text': '正确', 'html': '正确'}, {'value': 'false', 'text': '错误', 'html': '错误'}]
+    return options
+
+
+def _parse_sub_questions(node, parent_qid, base_url='', asset=None):
+    sub_nodes = [c for c in node.all() if set(c.attrs.get('class', '').split()) & _SUB_QUESTION_CLASSES]
+    # Keep outermost sub-question containers inside this parent.
+    sub_nodes = [s for s in sub_nodes if not any(p in sub_nodes for p in _ancestors(s))]
+    subs = []
+    for idx, sub in enumerate(sub_nodes, 1):
+        sf = fields(sub)
+        sub_qid = question_id(sub) or f'{parent_qid}_{idx}'
+        sub_stem = sub.first(cls='qtContent') or sub.first(cls='workTextWrap') or sub.first(cls='timuStyle') or sub.first(cls='mark_name') or sub.first(cls='Zy_TItle') or sub
+        sub_text = clean_text(sub_stem)
+        sub_code = sf.get('type' + sub_qid, sf.get('answertype' + sub_qid, sf.get('questionType', '')))
+        sub_kind = TYPE_MAP.get(sub_code) or SPECIAL_TYPE_MAP.get(sub_code) or 'essay'
+        if not sub_code:
+            for label, val in [('多选', 'multiple'), ('单选', 'single'), ('判断', 'judgment'), ('填空', 'blank')]:
+                if label in sub_text[:50]:
+                    sub_kind = val
+                    break
+        sub_opts = _extract_options(sub, sub_kind, base_url, asset)
+        if sub_opts and sub_kind == 'essay':
+            sub_kind = 'single'
+        subs.append({
+            'id': sub_qid,
+            'index': idx,
+            'type': sub_kind,
+            'type_code': sub_code,
+            'label': TYPE_LABELS.get(sub_kind, '子题'),
+            'text': sub_text,
+            'html': safe_html(sub_stem, base_url, asset),
+            'options': [{k: v for k, v in o.items() if k != '_fingerprint'} for o in sub_opts],
+        })
+    return subs
+
+
+def _media_hints(node):
+    hints = []
+    if node.all('audio'):
+        hints.append('含音频媒体')
+    if node.all('video'):
+        hints.append('含视频媒体')
+    for src in node.all('source'):
+        t = (src.attrs.get('type') or '').lower()
+        if 'audio' in t and '含音频媒体' not in hints:
+            hints.append('含音频媒体')
+        if 'video' in t and '含视频媒体' not in hints:
+            hints.append('含视频媒体')
+    return hints
+
+
 def parse_questions(markup, base_url='', asset=None):
     root = parse(markup)
     result = []
     for n in question_nodes(root):
         f = fields(n)
         qid = question_id(n)
-        stem = n.first(cls='qtContent') or n.first(cls='workTextWrap') or n.first(cls='timuStyle') or n.first(cls='mark_name') or n.first(cls='Zy_TItle')
+        sub_set = {c for c in n.all() if set(c.attrs.get('class', '').split()) & _SUB_QUESTION_CLASSES}
+        def _outer_first(cls_name):
+            for hit in n.all(cls=cls_name):
+                if hit not in sub_set and not any(p in sub_set for p in _ancestors(hit)):
+                    return hit
+            return None
+        stem = _outer_first('qtContent') or _outer_first('workTextWrap') or _outer_first('timuStyle') or _outer_first('mark_name') or _outer_first('Zy_TItle')
         if not stem or not qid:
             continue
         text = clean_text(stem)
         if not text and not any(stem.all(tag) for tag in ('img', 'math', 'audio', 'video', 'iframe')):
             continue
         code = f.get('type' + qid, f.get('answertype' + qid, f.get('questionType', f.get('questionDataType', ''))))
-        kind = TYPE_MAP.get(code, 'unsupported')
+        kind = TYPE_MAP.get(code) or SPECIAL_TYPE_MAP.get(code) or 'unsupported'
+        heading = n.first(cls='mark_name') or n.first(cls='titType') or n.first(cls='stemGray') or n.first(cls='stemDiv') or stem
+        type_text = n.attrs.get('typename', '') + ' ' + clean_text(heading)[:70]
         if not code:
-            heading = n.first(cls='mark_name') or n.first(cls='titType') or n.first(cls='stemGray') or n.first(cls='stemDiv') or stem
-            type_text = n.attrs.get('typename', '') + ' ' + clean_text(heading)[:70]
-            for label, value in [('多选', 'multiple'), ('单选', 'single'), ('判断', 'judgment'), ('填空', 'blank'), ('简答', 'essay'), ('论述', 'essay'), ('计算', 'essay')]:
+            for label, value in [
+                ('多选', 'multiple'), ('单选', 'single'), ('判断', 'judgment'), ('填空', 'blank'),
+                ('简答', 'essay'), ('论述', 'essay'), ('计算', 'essay'),
+                ('完形', 'compound'), ('阅读', 'compound'), ('复合', 'compound'),
+                ('连线', 'matching'), ('排序', 'ordering'), ('口语', 'oral'), ('程序', 'coding'), ('编程', 'coding'),
+            ]:
                 if label in type_text:
                     kind = value
-                    code = {'single': '0', 'multiple': '1', 'blank': '2', 'judgment': '3', 'essay': '4'}[kind]
+                    code = {'single': '0', 'multiple': '1', 'blank': '2', 'judgment': '3', 'essay': '4',
+                            'compound': '9', 'matching': '10', 'ordering': '11', 'oral': '12', 'coding': '13'}[kind]
                     break
-        options = []
-        candidates = n.all(cls='answerBg') or n.all(cls='answerList') or n.all(cls='optionCon')
-        # PC: ul.mark_letter > li; phone: div.answerList.radio / .check.
-        if not candidates:
-            for container in n.all(cls='mark_letter') + n.all(cls='stem_answer'):
-                candidates.extend(container.all('li'))
-        if not candidates and kind in {'single', 'multiple', 'judgment'}:
-            candidates = n.all('li')
-        for opt in candidates:
-            opt_text = clean_text(opt)
-            radio = next((x for x in opt.all('input') if x.attrs.get('type', '').lower() in {'radio', 'checkbox'}), None)
-            label = (radio.attrs.get('value') if radio else None) or opt.attrs.get('data') or opt.attrs.get('data-value') or ''
-            marker = opt.first(cls='num_option') or opt.first(cls='num_option_dx')
-            if not label and marker:
-                label = marker.attrs.get('data') or marker.attrs.get('data-value') or clean_text(marker)
-            prefix = re.match(r'^\s*([A-Z])\s*[.．、:：\s]', opt_text)
-            if not label and prefix:
-                label = prefix.group(1)
-            label = str(label or '').strip()
-            if kind == 'judgment' and label.lower() in {'true', 'false'}:
-                label = label.lower()
-            if not re.fullmatch(r'[A-Z]|true|false|0|1', label):
-                continue
-            if any(o['value'] == label for o in options):
-                continue
-            content = opt.first(cls='after') or opt.first(cls='answer_p') or opt.first(cls='optionContent') or opt.first(cls='qtDetail') or opt
-            options.append({'value': label, 'text': clean_text(content), 'html': safe_html(content, base_url, asset), '_fingerprint': _content_fingerprint(content, base_url)})
-        if kind == 'judgment' and not options:
-            options = [{'value': 'true', 'text': '正确', 'html': '正确'}, {'value': 'false', 'text': '错误', 'html': '错误'}]
+        elif code.isdigit() and int(code) > 8 and kind == 'unsupported':
+            for label, value in [('完形', 'compound'), ('阅读', 'compound'), ('连线', 'matching'), ('排序', 'ordering'), ('口语', 'oral'), ('程序', 'coding'), ('编程', 'coding')]:
+                if label in type_text:
+                    kind = value
+                    break
+
+        sub_questions = _parse_sub_questions(n, qid, base_url, asset)
+        if sub_questions and kind == 'unsupported':
+            kind = 'compound'
+
+        options = [] if sub_questions else _extract_options(n, kind, base_url, asset)
         # 'answertype{qid}' is platform metadata, never an answer blank.
         # Match supported answer field shapes for this exact question instead
         # of treating every field beginning with 'answer' as an editor.
@@ -312,10 +416,68 @@ def parse_questions(markup, base_url='', asset=None):
             kind = 'unsupported'
         fingerprint = [qid, code or kind, _content_fingerprint(stem, base_url), [(o['value'], o.pop('_fingerprint', o['text'])) for o in options], blank_names]
         signature = hashlib.sha256(json.dumps(fingerprint, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()[:24]
-        result.append({'id': qid, 'type': kind, 'type_code': code, 'label': TYPE_LABELS[kind], 'text': text,
-                       'html': safe_html(stem, base_url, asset), 'options': options, 'blank_names': blank_names,
-                       'blank_count': len(blank_names) or (1 if kind == 'blank' else 0), 'signature': signature})
+        item = {'id': qid, 'type': kind, 'type_code': code, 'label': TYPE_LABELS[kind], 'text': text,
+                'html': safe_html(stem, base_url, asset), 'options': options, 'blank_names': blank_names,
+                'blank_count': len(blank_names) or (1 if kind == 'blank' else 0), 'signature': signature}
+        if sub_questions:
+            item['sub_questions'] = sub_questions
+            sub_text = '\n'.join(f'({s["index"]}) {s["text"]}' for s in sub_questions if s.get('text'))
+            if sub_text:
+                item['text'] = (text + '\n' + sub_text).strip()
+            sub_html = ''.join(f'<div class="sub-question"><strong>({s["index"]}) {html.escape(s["label"])}</strong>{s["html"]}</div>' for s in sub_questions)
+            if sub_html:
+                item['html'] = item['html'] + sub_html
+        hints = _media_hints(n)
+        if hints:
+            item['media_hints'] = hints
+        result.append(item)
     return result
+
+
+def extract_mobile_question_links(markup, base_url=''):
+    """Extract per-question URLs from mobile answer sheet / pagination controls."""
+    root = parse(markup)
+    urls = []
+    seen = set()
+
+    def _add(url):
+        if not url:
+            return
+        full = urljoin(base_url, html.unescape(url))
+        if full.startswith(('http://', 'https://')) and full not in seen:
+            seen.add(full)
+            urls.append(full)
+
+    for node in root.all():
+        if node.tag in {'script', 'style'}:
+            continue
+        href = node.attrs.get('href') or node.attrs.get('data-url') or ''
+        if href and re.search(r'(?:questionId|pageNum|questionIndex)=', href, re.I):
+            _add(href)
+        for attr in ('onclick', 'data-onclick'):
+            val = node.attrs.get(attr) or ''
+            m = re.search(r"getTheNextQuestion\(\s*['\"]?(\d+)['\"]?", val)
+            if m and base_url:
+                qid = m.group(1)
+                parsed = urlsplit(base_url)
+                qs = parse_qs(parsed.query)
+                if 'questionId' in qs:
+                    new_q = re.sub(r'([?&])questionId=\d+', rf'\1questionId={qid}', base_url)
+                else:
+                    sep = '&' if '?' in base_url else '?'
+                    new_q = f'{base_url}{sep}questionId={qid}'
+                _add(new_q)
+    # Also check hidden questionIds list if present on mobile pages.
+    f = fields(root)
+    raw_ids = f.get('questionIds') or f.get('allQuestionIds') or ''
+    if raw_ids and base_url:
+        for qid in re.findall(r'\d+', raw_ids):
+            if 'questionId=' in base_url:
+                _add(re.sub(r'([?&])questionId=\d+', rf'\1questionId={qid}', base_url))
+            else:
+                sep = '&' if '?' in base_url else '?'
+                _add(f'{base_url}{sep}questionId={qid}')
+    return urls
 
 
 def _has_mobile_pagination_controls(root):
@@ -427,4 +589,6 @@ def explicit_status(text):
         return 'pending'
     if re.search(r'已提交|已交|已完成|待批阅|已批阅|已作答', text):
         return 'submitted'
+    if re.search(r'未开始|尚未开放|未开放', text):
+        return 'not_started'
     return 'unknown'

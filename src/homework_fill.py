@@ -615,12 +615,21 @@ def _identity_matches(record, markup, url):
 
 
 def _deadline_reason(record, defer_missing=False):
-    if record.get('availability') == 'closed':
+    if record.get('lifecycle_status') == 'not_started' or record.get('status') == 'not_started':
+        return '此作业尚未开放，未填入'
+    if record.get('availability') == 'closed' or record.get('lifecycle_status') == 'closed_unsubmitted':
         return '平台已关闭此作业，未填入'
     status = record.get('status', '')
     if status in {'submitted', '已交', '已提交', '已完成'}:
         return '此作业已提交，未填入'
-    if status not in {'pending', '未交', '未提交', '未完成'}:
+    lab_info = record.get('lab_report') or {}
+    allow_overdue = (
+        record.get('availability') == 'overdue_open'
+        or record.get('lifecycle_status') in {'overdue_open', 'redo'}
+        or bool(lab_info.get('allow_makeup'))
+        or str(lab_info.get('status_code') or '') == '5'
+    )
+    if status not in {'pending', '未交', '未提交', '未完成'} and not allow_overdue:
         return '作业提交状态尚未核实，请先刷新'
     deadline = record.get('deadline')
     if not deadline:
@@ -632,7 +641,7 @@ def _deadline_reason(record, defer_missing=False):
     try:
         dt = datetime.fromisoformat(str(deadline).replace('Z', '+00:00'))
         current = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
-        if dt <= current:
+        if dt <= current and not allow_overdue:
             return '此作业已截止，未填入'
     except (ValueError, TypeError):
         return '截止时间格式无法核实，请先刷新'
@@ -803,7 +812,12 @@ def fill_assignment(key):
 
 def _local_attachment_files(b, files):
     """Resolve saved attachment records to files inside this project's data dir."""
-    root = (Path(b.DATA_DIR) / 'answer_attachments').resolve()
+    roots = [(Path(b.DATA_DIR) / 'answer_attachments').resolve()]
+    runtime_data = getattr(getattr(b, 'runtime', None), 'DATA_DIR', None)
+    if runtime_data is not None:
+        fallback = (Path(runtime_data) / 'answer_attachments').resolve()
+        if fallback not in roots:
+            roots.append(fallback)
     resolved = []
     for info in files or []:
         if not isinstance(info, dict):
@@ -812,9 +826,11 @@ def _local_attachment_files(b, files):
         name = Path(str(info.get('path') or '')).name
         if not file_id or Path(name).stem != file_id:
             continue
-        path = (root / name).resolve()
-        if path.is_relative_to(root) and path.is_file():
-            resolved.append({'path': str(path), 'name': info.get('name') or name})
+        for root in roots:
+            path = (root / name).resolve()
+            if path.is_relative_to(root) and path.is_file():
+                resolved.append({'path': str(path), 'name': info.get('name') or name})
+                break
     return resolved
 
 

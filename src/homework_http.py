@@ -6,6 +6,7 @@ import gzip
 import http.client
 import http.cookiejar
 import json
+import random
 import re
 import ssl
 import threading
@@ -24,8 +25,46 @@ _USER_AGENT = (
 )
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _POOL_IDLE_SEC = 25.0
+_MAX_PER_HOST = 4
+# Unstable links drop TLS connections mid-read ("UNEXPECTED_EOF"). Safe
+# (GET/HEAD) requests are retried on a fresh connection after a short pause.
+# Timeouts are not retried: each already cost the full timeout, and retrying
+# them made slow refreshes far slower.
+_NETWORK_RETRIES = 2
+_RETRY_DELAYS = (0.5, 1.2)
+_TRANSIENT_ERRORS = (ssl.SSLError, ConnectionError, http.client.IncompleteRead, EOFError)
 _SSL_CONTEXT_LOCK = threading.Lock()
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+class RateLimitedError(RuntimeError):
+    """Raised when the remote host returns HTTP 429/503 or rate-limit text."""
+
+
+class ChallengeRequiredError(RuntimeError):
+    """Raised when the remote host presents a slider/captcha risk challenge."""
+
+
+def sleep_jitter(min_sec: float = 0.04, max_sec: float = 0.14) -> None:
+    if max_sec > 0 and max_sec >= min_sec >= 0:
+        time.sleep(random.uniform(min_sec, max_sec))
+
+
+def classify_risk_response(status: int, body_text: str = '', url: str = '') -> str | None:
+    """Return 'rate_limited', 'challenge', or None."""
+    if int(status or 0) in (429, 503):
+        return 'rate_limited'
+    text = str(body_text or '')
+    lower_url = str(url or '').lower()
+    if any(marker in lower_url for marker in ('/captcha', 'antispider', 'waf')):
+        return 'challenge'
+    if any(marker in text for marker in ('nc-container', 'geetest_panel', 'geetest_widget', 'verify-wrap', '滑块验证', '安全校验', '行为验证')):
+        return 'challenge'
+    # Only explicit wording: the generic "请稍后再试" also appears in normal
+    # pages' script text (e.g. "设备存在风险，请稍后再试或换设备").
+    if any(marker in text for marker in ('访问过于频繁', '请求过于频繁', '操作太频繁')):
+        return 'rate_limited'
+    return None
 
 
 def _shared_ssl_context() -> ssl.SSLContext:
@@ -60,11 +99,19 @@ class FastResponse:
     def text(self) -> str:
         ctype = self.headers.get('content-type', '')
         match = re.search(r'charset\s*=\s*["\']?([A-Za-z0-9._-]+)', ctype, re.I)
-        encoding = match.group(1) if match else 'utf-8'
+        if match:
+            encoding = match.group(1)
+            try:
+                return self._body.decode(encoding, errors='replace')
+            except LookupError:
+                return self._body.decode('utf-8', errors='replace')
         try:
-            return self._body.decode(encoding, errors='replace')
-        except LookupError:
-            return self._body.decode('utf-8', errors='replace')
+            return self._body.decode('utf-8', errors='strict')
+        except UnicodeDecodeError:
+            try:
+                return self._body.decode('gb18030', errors='strict')
+            except UnicodeDecodeError:
+                return self._body.decode('utf-8', errors='replace')
 
     def json(self):
         return json.loads(self.text())
@@ -149,12 +196,19 @@ class FastCookieContext:
     is_fast_http_context = True
     supports_concurrent_requests = True
 
-    def __init__(self, session_path: Path | None = None, *, state: dict | None = None, run_in_browser=None):
+    def __init__(self, session_path: Path | None = None, *, state: dict | None = None, run_in_browser=None,
+                 max_per_host: int = _MAX_PER_HOST, retry_backoff: float = 0.5, max_rate_retries: int = 2):
         self.session_path = Path(session_path) if session_path else None
         self.run_in_browser = run_in_browser
         self._lock = threading.RLock()
         self._tls = threading.local()
         self._all_pools: list[dict] = []
+        self._host_limit = max(1, min(_MAX_PER_HOST, int(max_per_host)))
+        self._host_semaphores: dict[str, threading.BoundedSemaphore] = {}
+        self._throttled_hosts: dict[str, float] = {}
+        self._host_serial_locks: dict[str, threading.Lock] = {}
+        self._retry_backoff = max(0.0, float(retry_backoff))
+        self._max_rate_retries = max(0, int(max_rate_retries))
         self._jar = http.cookiejar.CookieJar()
         self._meta: dict[tuple[str, str, str], dict] = {}
         self._origins: list = []
@@ -302,6 +356,47 @@ class FastCookieContext:
                     pass
             pool.clear()
 
+    def _host_semaphore(self, host: str) -> threading.BoundedSemaphore:
+        key = (host or '').strip().lower()
+        with self._lock:
+            sem = self._host_semaphores.get(key)
+            if sem is None:
+                sem = threading.BoundedSemaphore(self._host_limit)
+                self._host_semaphores[key] = sem
+            return sem
+
+    def _note_host_rate_limit(self, host: str, cooldown_sec: float = 10.0) -> None:
+        key = (host or '').strip().lower()
+        if not key:
+            return
+        until = time.monotonic() + max(1.0, float(cooldown_sec))
+        with self._lock:
+            prev = self._throttled_hosts.get(key, 0.0)
+            if until > prev:
+                self._throttled_hosts[key] = until
+
+    def is_host_throttled(self, host: str, *, now: float | None = None) -> bool:
+        key = (host or '').strip().lower()
+        cur = time.monotonic() if now is None else now
+        with self._lock:
+            until = self._throttled_hosts.get(key, 0.0)
+            if until <= cur:
+                self._throttled_hosts.pop(key, None)
+                return False
+            return True
+
+    def host_concurrency_limit(self, host: str, *, now: float | None = None) -> int:
+        return 1 if self.is_host_throttled(host, now=now) else self._host_limit
+
+    def _host_serial_lock(self, host: str) -> threading.Lock:
+        key = (host or '').strip().lower()
+        with self._lock:
+            lock = self._host_serial_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._host_serial_locks[key] = lock
+            return lock
+
     def _thread_pool(self) -> dict:
         pool = getattr(self._tls, 'pool', None)
         if pool is None:
@@ -378,31 +473,49 @@ class FastCookieContext:
         if cookie_header and 'cookie' not in lower_keys:
             req_headers['Cookie'] = cookie_header
 
-        for attempt in range(2):
-            conn, was_pooled = self._get_conn(parsed.scheme, host, port, timeout_sec)
+        throttled = self.is_host_throttled(host)
+        with self._host_semaphore(host):
+            serial_ctx = self._host_serial_lock(host) if throttled else None
+            if serial_ctx is not None:
+                serial_ctx.acquire()
             try:
-                conn.request(method, target, body=body, headers=req_headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                msg = resp.headers
-                status = resp.status
-                will_close = resp.will_close or msg.get('connection', '').lower() == 'close'
-                if will_close:
+                retries_left = _NETWORK_RETRIES if method.upper() in ('GET', 'HEAD') else 0
+                stale_retry = True
+                while True:
+                    conn, was_pooled = self._get_conn(parsed.scheme, host, port, timeout_sec)
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
-                else:
-                    self._put_conn(parsed.scheme, host, port, conn)
-                break
-            except (http.client.HTTPException, OSError, EOFError):
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                if attempt == 0 and was_pooled:
-                    continue
-                raise
+                        conn.request(method, target, body=body, headers=req_headers)
+                        resp = conn.getresponse()
+                        raw = resp.read()
+                        msg = resp.headers
+                        status = resp.status
+                        will_close = resp.will_close or msg.get('connection', '').lower() == 'close'
+                        if will_close:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                        else:
+                            self._put_conn(parsed.scheme, host, port, conn)
+                        break
+                    except (http.client.HTTPException, OSError, EOFError) as exc:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        if was_pooled and stale_retry:
+                            # An idle pooled connection may simply have expired.
+                            stale_retry = False
+                            continue
+                        if (not isinstance(exc, _TRANSIENT_ERRORS) or isinstance(exc, TimeoutError)
+                                or isinstance(exc, ssl.SSLCertVerificationError) or retries_left <= 0):
+                            raise
+                        delay = _RETRY_DELAYS[min(_NETWORK_RETRIES - retries_left, len(_RETRY_DELAYS) - 1)]
+                        retries_left -= 1
+                        time.sleep(delay + random.uniform(0.0, 0.25))
+            finally:
+                if serial_ctx is not None:
+                    serial_ctx.release()
 
         if msg.get_all('Set-Cookie'):
             with self._lock:
@@ -437,10 +550,23 @@ class FastCookieContext:
         timeout_sec = max(0.5, float(timeout or 15000) / 1000.0)
         redirect_limit = 20 if max_redirects is None else max(0, int(max_redirects))
         hops = 0
+        rate_attempt = 0
         while True:
             status, resp_headers, content, _msg = self._single_hop(
                 current_method, current_url, req_headers, body, timeout_sec
             )
+            if status in (429, 503):
+                self._note_host_rate_limit(urllib.parse.urlsplit(current_url).hostname or '')
+            if status in (429, 503) and rate_attempt < self._max_rate_retries:
+                retry_after = resp_headers.get('retry-after', '')
+                try:
+                    delay = max(0.0, min(10.0, float(retry_after)))
+                except (TypeError, ValueError):
+                    delay = self._retry_backoff * (2 ** rate_attempt) + random.uniform(0.0, 0.15)
+                rate_attempt += 1
+                if delay > 0:
+                    time.sleep(delay)
+                continue
             if status in _REDIRECT_CODES and hops < redirect_limit:
                 location = resp_headers.get('location')
                 if not location:
@@ -467,5 +593,7 @@ class FastCookieContext:
             break
 
         if fail_on_status_code and status >= 400:
+            if status in (429, 503):
+                raise RateLimitedError(f'HTTP {status}')
             raise RuntimeError(f'HTTP {status}')
         return FastResponse(status, current_url, resp_headers, content)

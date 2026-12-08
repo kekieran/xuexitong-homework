@@ -30,6 +30,7 @@ READ_PATHS = {
     'fill': '/labTemplate/report/fill/stuEdit',
     'children': '/labTemplate/report/my/getWordSubReportFillList',
     'instructions': '/labTemplate/report/fill/getDefaultFormData',
+    'edit_form': '/labTemplate/report/fill/getStuEditFormUrl',
 }
 LOCAL_ZONE = timezone(timedelta(hours=8))
 PENDING_STATUSES = {'0', '1', '2', '5'}
@@ -38,6 +39,20 @@ STATUS_LABELS = {'0': '待查看', '1': '已查看', '2': '已保存', '3': '待
                  '4': '已批阅', '5': '待重做', '99': '待建组'}
 NO_DEADLINE = {'无截止时间', '无截止', '不限', '不限制', '不限时', '永久', '无限制'}
 _ID = re.compile(r'[A-Za-z0-9_-]{1,160}\Z')
+_PRIVACY_KEYS = frozenset(('stuList', 'stuStatusList', 'studentList', 'stuInfoList', 'memberList', 'groupStuList'))
+
+
+def _strip_privacy(obj):
+    """Immediately drop other-students privacy lists at parsing entry points."""
+    if isinstance(obj, dict):
+        return {k: _strip_privacy(v) for k, v in obj.items() if k not in _PRIVACY_KEYS}
+    if isinstance(obj, list):
+        return [_strip_privacy(item) for item in obj]
+    return obj
+
+
+def _bool_flag(value):
+    return value in (True, 1, '1', 'true', 'True')
 
 
 def _identifier(value):
@@ -194,9 +209,47 @@ def parse_notice(notice):
     }
 
 
+def _extract_compliance(fill, data=None):
+    """Extract submission compliance constraints from fill/detail payloads."""
+    raw = fill.get('compliance') if isinstance(fill.get('compliance'), dict) else {}
+    sources = [raw, fill] + ([data] if isinstance(data, dict) else [])
+
+    def pick(*names):
+        for src in sources:
+            for name in names:
+                if src.get(name) not in (None, ''):
+                    return src[name]
+        return None
+
+    compliance = {}
+    exts = pick('allowedExtensions', 'allowExts', 'extensions', 'fileTypes', 'accept', 'allowed_extensions')
+    if exts is not None:
+        compliance['allowed_extensions'] = exts
+    max_files = pick('maxFiles', 'maxCount', 'fileCount', 'limit', 'max_files')
+    if max_files is not None:
+        compliance['max_files'] = max_files
+    max_size = pick('maxSize', 'maxBytes', 'fileSize', 'max_size')
+    if max_size is not None:
+        compliance['max_size'] = max_size
+    naming_rule = pick('namingRule', 'naming_rule')
+    if naming_rule is not None:
+        compliance['namingRule'] = naming_rule
+    rename_name = pick('renameName', 'rename_name')
+    if rename_name is not None:
+        compliance['renameName'] = rename_name
+    required_kw = pick('requiredKeyword', 'required_keyword')
+    if required_kw is not None:
+        compliance['requiredKeyword'] = required_kw
+    remark = pick('remark')
+    if remark is not None:
+        compliance['remark'] = str(remark)
+    return compliance
+
+
 def candidate_from_row(row, origin=DEFAULT_ORIGIN, fid=DEFAULT_FID, now=None):
     if not isinstance(row, dict):
         return None
+    row = {k: v for k, v in row.items() if k not in _PRIVACY_KEYS}
     origin = trusted_origin(origin)
     report_id = _identifier(row.get('reportId'))
     fid = _identifier(_first(row, 'fid', 'deptId') or fid)
@@ -210,27 +263,71 @@ def candidate_from_row(row, origin=DEFAULT_ORIGIN, fid=DEFAULT_FID, now=None):
                   and _stamp(row.get('reportStartTime')) is not None)
     deadline, deadline_kind = _deadline(row.get('reportEndTime'),
                                         row.get('deadlineKind') == 'none' or open_ended)
+    allow_makeup = _bool_flag(_first(row, 'isReportSupplementarySubmit', 'isSupplementarySubmit'))
+    now_dt = _now(now)
+    start_stamp = _stamp(row.get('reportStartTime'))
+    start_dt = _datetime(start_stamp)
+    end_dt = _datetime(deadline)
     target = {'origin': origin, 'fid': fid, 'report_id': report_id,
               'type': row.get('type'), 'status_code': status_code,
               'status_label': STATUS_LABELS.get(status_code, ''),
               'belong_type': row.get('belongType'),
               'is_virtual': row.get('isVirtual') in (True, 1, '1'),
               'group_mode': row.get('groupMode'),
-              'course_id': _identifier(row.get('moocCourseId'))}
-    stamp = _now(now).isoformat(timespec='seconds')
-    return {
+              'course_id': _identifier(row.get('moocCourseId')),
+              'allow_makeup': allow_makeup}
+    if row.get('totalScore') not in (None, ''):
+        target['total_score'] = row.get('totalScore')
+    if row.get('resubmitLimit') not in (None, ''):
+        target['resubmit_limit'] = row.get('resubmitLimit')
+    rollback_reason = str(row.get('rollbackReason') or '').strip()
+    if rollback_reason:
+        target['rollback_reason'] = rollback_reason
+    if row.get('noticeMoocClassIds') not in (None, ''):
+        target['notice_mooc_class_ids'] = row.get('noticeMoocClassIds')
+    section_id = _identifier(_first(row, 'moocCourseSectionId', 'sectionId'))
+    if section_id:
+        target['section_id'] = section_id
+
+    stamp = now_dt.isoformat(timespec='seconds')
+    result = {
         'source_kind': SOURCE_KIND, 'course': str(_first(row, 'moocCourseName', 'courseName') or ''),
         'title': str(row['reportName']), 'identities': [canonical],
         'entry_url': _entry(origin, fid, report_id, target['course_id'], belong_type=target['belong_type'],
                             is_virtual=target['is_virtual'], group_mode=target['group_mode'],
                             report_type=target['type']), 'lab_report': target,
         'status': _status(status_code), 'status_checked_at': stamp,
-        'metadata_checked_at': stamp, 'start': _stamp(row.get('reportStartTime')),
+        'metadata_checked_at': stamp, 'start': start_stamp,
         # A template creation date, course start, or reminder is not publication.
         'published_at': _stamp(_first(row, 'reportPublishTime', 'publishTime', 'publishedAt')),
         'deadline': deadline, 'deadline_kind': deadline_kind,
         'deadline_source': 'detail' if deadline_kind != 'unknown' else None,
     }
+    if status_code in SUBMITTED_STATUSES:
+        result['lifecycle_status'] = 'submitted'
+    elif status_code == '5':
+        result['lifecycle_status'] = 'redo'
+        result['availability'] = 'open'
+        result['status_label'] = '退回待重做'
+        result['submission_note'] = '待重做'
+    elif status_code in {'0', '1', '2', '99'}:
+        if start_dt is not None and now_dt < start_dt:
+            result['lifecycle_status'] = 'not_started'
+            result['availability'] = 'not_started'
+            result['status_label'] = f'未开始 · {start_dt.month:02d}月{start_dt.day:02d}日 {start_dt:%H:%M} 开放'
+        elif end_dt is None or now_dt <= end_dt:
+            result['lifecycle_status'] = 'ongoing'
+            result['availability'] = 'open'
+        elif allow_makeup:
+            result['lifecycle_status'] = 'overdue_open'
+            result['availability'] = 'overdue_open'
+            result['status_label'] = '已过期，可补交'
+            result['submission_note'] = '已过期，可补交'
+        else:
+            result['lifecycle_status'] = 'closed_unsubmitted'
+            result['availability'] = 'closed'
+            result['status_label'] = '已过期未交'
+    return result
 
 
 def should_import(candidate, now=None, existing=False):
@@ -239,6 +336,8 @@ def should_import(candidate, now=None, existing=False):
     if not candidate.get('identities'):
         return False
     if existing:
+        return True
+    if candidate.get('lifecycle_status') in {'redo', 'overdue_open', 'not_started'}:
         return True
     now = _now(now)
     published = _datetime(candidate.get('published_at'))
@@ -291,7 +390,7 @@ def _get(context, origin, endpoint, params):
             raise RuntimeError('LOGIN_REQUIRED:' + urlsplit(origin).hostname)
         if str(payload.get('code')) != '1000':
             raise RuntimeError('作业读取未成功，请在原网页检查登录和访问权限')
-        return payload.get('data')
+        return _strip_privacy(payload.get('data'))
     finally:
         dispose_response(response)
 
@@ -514,6 +613,165 @@ def _form_prefill_instructions(data):
     return {'instructions_text': '\n\n'.join(text_parts), 'instructions_html': ''.join(html_parts)}
 
 
+_DETAIL_TEXT_FIELDS = (
+    ('experimentPurpose', '实验目的'),
+    ('experimentContent', '实验内容'),
+    ('requirements', '实验要求'),
+    ('requirement', '实验要求'),
+    ('reportDesc', '实验说明'),
+    ('description', '实验说明'),
+    ('content', '实验内容'),
+    ('remark', '备注说明'),
+)
+_TEMPLATE_LIST_FIELDS = (
+    'templateFiles', 'templateFile', 'templateList', 'guideFiles',
+    'attachFiles', 'attachmentFiles', 'reportFiles', 'teacherFiles',
+    'wordTemplate', 'stuTemplate', 'template',
+)
+_TEMPLATE_PATH_PAIRS = (
+    ('templatePath', 'templateName'),
+    ('templateUrl', 'templateName'),
+    ('wordTemplatePath', 'wordTemplateName'),
+)
+
+
+def _extract_form_fields(data):
+    """Extract full field schema from getDefaultFormData for type=1 online forms."""
+    if not isinstance(data, list):
+        return []
+    result = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        alias = str(item.get('alias') or item.get('field') or item.get('name') or '').strip()
+        label = str(item.get('title') or item.get('label') or item.get('fieldName') or alias).strip()
+        compt = str(item.get('compt') or item.get('type') or '').strip()
+        if not (alias or label):
+            continue
+        val = item.get('val')
+        has_value = bool(val and (not isinstance(val, list) or any(str(v).strip() for v in val)))
+        result.append({
+            'alias': alias,
+            'label': label,
+            'compt': compt,
+            'required': _bool_flag(item.get('required') or item.get('isRequired')),
+            'has_value': has_value,
+        })
+    return result
+
+
+def _extract_group_info(data, fill, details):
+    """Extract team/group status hint for group reports (belongType=1 or isVirtual=true)."""
+    is_group = str(details.get('belong_type')) == '1' or bool(details.get('is_virtual'))
+    if not is_group:
+        return None
+    src = fill if isinstance(fill, dict) else {}
+    d_src = data if isinstance(data, dict) else {}
+    group_name = str(_first(src, 'groupName', 'teamName') or _first(d_src, 'groupName', 'teamName') or '').strip()
+    is_leader = _bool_flag(_first(src, 'isLeader', 'leader'))
+    has_group = _bool_flag(_first(src, 'hasGroup', 'joinedGroup')) or bool(group_name)
+    status_code = str(details.get('status_code') or '')
+    if status_code == '99' or (details.get('is_virtual') and not has_group):
+        status_label = '待建组 / 需先加入或创建小组'
+    elif has_group and is_leader:
+        status_label = f'已成组（组长）{(" · " + group_name) if group_name else ""}'
+    elif has_group:
+        status_label = f'已成组{(" · " + group_name) if group_name else ""}'
+    else:
+        status_label = '小组报告（请确认组队状态）'
+    return {
+        'is_group': True,
+        'is_virtual': bool(details.get('is_virtual')),
+        'group_mode': details.get('group_mode'),
+        'group_name': group_name,
+        'is_leader': is_leader,
+        'has_group': has_group,
+        'status_label': status_label,
+    }
+
+
+def _build_compliance_card(details, compliance):
+    """Build structured submission specification / scoring / makeup card."""
+    card = {}
+    if details.get('total_score') not in (None, ''):
+        card['total_score'] = details['total_score']
+    card['allow_makeup'] = bool(details.get('allow_makeup'))
+    if details.get('resubmit_limit') not in (None, ''):
+        card['resubmit_limit'] = details['resubmit_limit']
+    if details.get('upload_type') is not None:
+        card['upload_type'] = str(details['upload_type'])
+    if isinstance(compliance, dict):
+        for key in ('allowed_extensions', 'max_files', 'max_size', 'namingRule', 'renameName', 'requiredKeyword', 'remark'):
+            if compliance.get(key) not in (None, ''):
+                card[key] = compliance[key]
+    return card
+
+
+def _extract_detail_instructions(data, fill):
+    """Extract non-empty experiment description/requirements from detail payloads."""
+    text_parts, html_parts, seen = [], [], set()
+    for source in (data, fill):
+        if not isinstance(source, dict):
+            continue
+        for key, label in _DETAIL_TEXT_FIELDS:
+            raw = source.get(key)
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            parsed = dom.parse(raw)
+            text = dom.clean_text(parsed).strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            text_parts.append(label + '\n' + text)
+            body_html = dom.safe_html(parsed) if '<' in raw else '<p>' + html.escape(text).replace('\n', '<br>') + '</p>'
+            html_parts.append('<h4>' + label + '</h4>' + body_html)
+    if not text_parts:
+        return None
+    return {'instructions_text': '\n\n'.join(text_parts), 'instructions_html': ''.join(html_parts)}
+
+
+def _extract_template_attachments(data, fill, origin):
+    """Extract teacher/template attachments from detail payloads without failing on unknown shapes."""
+    result, seen_urls = [], set()
+
+    def add_item(raw_path, raw_name, raw_preview=None, raw_size=None):
+        url = _file_url(raw_path, origin)
+        if not url or url in seen_urls:
+            return
+        seen_urls.add(url)
+        entry = {'name': str(raw_name or '实验模板').strip() or '实验模板', 'url': url, 'role': 'teacher'}
+        preview = _file_url(raw_preview, origin) if raw_preview else ''
+        if preview:
+            entry['preview_url'] = preview
+        if isinstance(raw_size, (int, float)):
+            entry['size'] = raw_size
+        result.append(entry)
+
+    for source in (data, fill):
+        if not isinstance(source, dict):
+            continue
+        for key in _TEMPLATE_LIST_FIELDS:
+            raw = source.get(key)
+            if not raw:
+                continue
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except ValueError:
+                    continue
+            items = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+            for item in items:
+                if isinstance(item, dict):
+                    add_item(_first(item, 'filePath', 'path', 'url', 'fileUrl'),
+                             _first(item, 'fileName', 'name', 'title'),
+                             item.get('filePreview'), item.get('fileSize'))
+        for path_key, name_key in _TEMPLATE_PATH_PAIRS:
+            raw_path = source.get(path_key)
+            if isinstance(raw_path, str) and raw_path.strip():
+                add_item(raw_path, source.get(name_key))
+    return result
+
+
 def read_report(context, record):
     """Return current metadata and genuine fields, without mutating cached content.
 
@@ -560,23 +818,33 @@ def read_report(context, record):
         fill = _get(context, target['origin'], 'fill', {'reportId': target['report_id'], 'deptId': target['fid']})
     if not isinstance(fill, dict):
         raise RuntimeError('当前作答信息无法识别，已有内容已保留')
+    data = _strip_privacy(data)
+    fill = _strip_privacy(fill)
     if fill.get('reportId') is not None and str(fill['reportId']) != target['report_id']:
         raise RuntimeError('当前作答身份不一致，已有内容已保留')
     row = dict(data, reportId=target['report_id'])
     row.setdefault('reportName', data.get('name') or record.get('title'))
     # Detail and list endpoints use different names for the same boundaries.
+    has_end = 'endTime' in data or 'reportEndTime' in data
+    has_start = 'startTime' in data or 'reportStartTime' in data
     if 'endTime' in data and 'reportEndTime' not in row:
         row['reportEndTime'] = data['endTime']
+    elif not has_end and record.get('deadline_kind') == 'known' and record.get('deadline'):
+        row['reportEndTime'] = record['deadline']
     if 'startTime' in data and 'reportStartTime' not in row:
         row['reportStartTime'] = data['startTime']
+    elif not has_start and record.get('start'):
+        row['reportStartTime'] = record['start']
     if fill.get('status') is not None:
         row['status'] = fill['status']
+    if fill.get('rollbackReason') and not row.get('rollbackReason'):
+        row['rollbackReason'] = fill['rollbackReason']
     candidate = candidate_from_row(row, target['origin'], target['fid'])
     if not candidate:
         raise RuntimeError('作业详情缺少必要字段，已有内容已保留')
     # A detail endpoint may omit fields available on the list. Absence is not an
     # instruction to clear a previously verified deadline or current state.
-    if candidate['deadline_kind'] == 'unknown':
+    if not has_end or candidate['deadline_kind'] == 'unknown':
         for field in ('deadline', 'deadline_kind', 'deadline_source'):
             candidate.pop(field, None)
     if row.get('status') is None:
@@ -586,7 +854,22 @@ def read_report(context, record):
         if not candidate.get(field):
             candidate.pop(field, None)
     details = dict(record.get('lab_report') or {})
+    has_policy_flag = ('isReportSupplementarySubmit' in data or 'isSupplementarySubmit' in data)
+    prev_allow_makeup = details.get('allow_makeup')
     details.update({key: value for key, value in candidate['lab_report'].items() if value not in (None, '')})
+    if not has_policy_flag and prev_allow_makeup is not None:
+        details['allow_makeup'] = prev_allow_makeup
+        if prev_allow_makeup and candidate.get('lifecycle_status') == 'closed_unsubmitted':
+            candidate['lifecycle_status'] = 'overdue_open'
+            candidate['availability'] = 'overdue_open'
+            candidate['status_label'] = '已过期，可补交'
+            candidate['submission_note'] = '已过期，可补交'
+    if 'isSupplementarySubmit' in fill:
+        # Student's own submission marker; never overwrite the policy field allow_makeup.
+        details['student_supplementary_submit'] = _bool_flag(fill.get('isSupplementarySubmit'))
+    compliance = _extract_compliance(fill, data)
+    if compliance:
+        details['compliance'] = compliance
     if data.get('uploadType') is not None:
         details['upload_type'] = data['uploadType']
     details['read_at'] = candidate['metadata_checked_at']
@@ -603,6 +886,10 @@ def read_report(context, record):
         try:
             defaults = f_instr.result() if f_instr is not None else _get(context, target['origin'], 'instructions', {
                 'reportId': target['report_id'], 'deptId': target['fid'], 'isTemplateAnswer': 'false'})
+            form_fields = _extract_form_fields(defaults)
+            if form_fields:
+                details['form_fields'] = form_fields
+                candidate['form_fields'] = form_fields
             instructions = _form_prefill_instructions(defaults)
             if instructions is not None:
                 details['instructions_source'] = 'form_prefill'
@@ -616,6 +903,16 @@ def read_report(context, record):
             # Optional default data must not suppress a verified current status
             # or erase cached requirements when only this request fails.
             warnings.append('表单预填说明尚未更新，已保留上次读取的说明，请在原网页核对')
+    if not candidate.get('instructions_text'):
+        detail_instructions = _extract_detail_instructions(data, fill)
+        if detail_instructions is not None:
+            details['instructions_source'] = 'report_detail'
+            details['instructions_read_at'] = details['read_at']
+            candidate.update(detail_instructions)
+            details['requirements_verified'] = True
+    template_files = _extract_template_attachments(data, fill, target['origin'])
+    if template_files:
+        candidate['attachments'] = template_files
     details['attachments_verified'] = True
     required_file_field = {'1': 'uploadImages', '2': 'currUploadFiles'}.get(str(details.get('upload_type'))) \
         if str(details.get('type')) == '2' else None
@@ -643,6 +940,15 @@ def read_report(context, record):
     if str(details.get('type')) == '3':
         sub = f_child.result() if f_child is not None else _get(context, target['origin'], 'children', {'reportId': target['report_id'], 'deptId': target['fid']})
         details['child_reports'] = _children(sub, target, details.get('course_id', ''))
+        if template_files:
+            details['word_template'] = template_files
+    group_info = _extract_group_info(data, fill, details)
+    if group_info:
+        details['group_info'] = group_info
+        candidate['group_info'] = group_info
+    compliance_card = _build_compliance_card(details, compliance)
+    if compliance_card:
+        candidate['compliance_card'] = compliance_card
     question = _upload_question(target['report_id'], details.get('upload_type')) if str(details.get('type')) == '2' else None
     if question:
         candidate.update(questions=[question], question_count=1, requirements=question['text'],
@@ -650,9 +956,42 @@ def read_report(context, record):
                          content_last_read=details['read_at'], content_entry_checked=candidate['entry_url'])
         if not details['requirements_verified']:
             warnings.append('已识别上传字段；具体实验要求和模板请在原网页核对')
+    elif str(details.get('type')) == '1' and details.get('form_fields'):
+        candidate['content_status'] = '已读取在线表单字段列表，请前往学习通填写并提交'
+        candidate['content_last_read'] = details['read_at']
     else:
         warnings.append('已读取子项说明和状态；Word 正文与模板请在原网页核对和填写' if str(details.get('type')) == '3'
                         else '原网页的作答字段尚未识别，请打开原网页完成，已有内容已保留')
         candidate['content_status'] = warnings[-1]
     candidate['content_warnings'] = warnings
     return candidate
+
+
+def read_report_extras(context, record, *, docs_dir=None):
+    """Non-blocking extended reads: type=1 edit_form URL and cross-module course materials."""
+    patch = {}
+    details = dict(record.get('lab_report') or {})
+    target_ok = identity(details.get('origin'), details.get('fid'), details.get('report_id'))
+    if target_ok and str(details.get('type')) == '1':
+        try:
+            edit_form = _get(context, details['origin'], 'edit_form', {
+                'reportId': details['report_id'], 'deptId': details['fid'],
+            })
+            if isinstance(edit_form, str) and edit_form.strip():
+                details['edit_form_url'] = edit_form.strip()
+                patch['lab_report'] = details
+            elif isinstance(edit_form, dict) and edit_form.get('url'):
+                details['edit_form_url'] = str(edit_form['url']).strip()
+                patch['lab_report'] = details
+        except Exception:
+            pass
+    try:
+        import homework_lab_courses as lab_courses
+        mat_info = lab_courses.match_course_materials(context, record, docs_dir=docs_dir)
+        if isinstance(mat_info, dict):
+            for key in ('primary_material', 'course_materials', 'checked_paths'):
+                if mat_info.get(key):
+                    patch[key] = mat_info[key]
+    except Exception:
+        pass
+    return patch
