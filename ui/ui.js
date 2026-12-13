@@ -23,7 +23,6 @@ const S = {
   // and which records the last refresh added or changed (key -> timestamp).
   jobStart: 0, outcome: null, fresh: null, diff: null,
   refreshUi: {pct: 0, course: '', countText: '', phase: '', finTimer: null, finLabel: ''},
-  diffRibbon: null,
   firstListAnimated: false, tabDir: 0, tabSeq: 0, tabTimer: 0, tabSwapEnter: false, prevCounts: null,
   addedKeys: null, deadlineChangedKeys: null,
   waveState: '', acctRevealState: '',
@@ -31,7 +30,7 @@ const S = {
   watchingSub: new Map(), subCheckBusyKey: null, subCheckSeq: 0,
   navDir: '', prevDoneDots: new Map(), aiHintKeys: new Map(),
   welcomeAnimated: false, bellRingUntil: 0, remOpenedKey: null,
-  dockPct: null, filterEnter: false, prevFilterCount: -1,
+  dockPct: null, filterEnter: false,
   lastImage: null, prevDockKey: null, listSelBox: null,
   historyExpanded: false, historyCleanConfirm: false,
   accountRemoveConfirmId: null, accountRenameId: null, accountRenameValue: '', accountRenameBusy: false,
@@ -135,6 +134,8 @@ const ICONS = {
   external: '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   clip: '<path d="M21 11.5l-8.5 8.5a5 5 0 0 1-7-7L14 4.5a3.5 3.5 0 0 1 5 5L10.5 18a2 2 0 0 1-3-3l7.5-7.5"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  skip: '<path d="M6 6.5v11l8-5.5-8-5.5z"/><path d="M18 6.5v11"/>',
+  list: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>',
   alert: '<path d="M12 4l9 16H3z"/><path d="M12 10v4"/><path d="M12 17.5v.01"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8v.01"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
@@ -161,6 +162,7 @@ const ICONS = {
   inbox: '<path d="M4 13l2.5-8h11L20 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 13h5l1 2h4l1-2h5"/>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
+  more: '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>',
 };
 function icon(name, cls = '') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -175,6 +177,73 @@ function icon(name, cls = '') {
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('class', ('icon ' + cls + (name === 'loader' ? ' spin' : '')).trim());
   svg.innerHTML = ICONS[name] || '';
+  return svg;
+}
+// 信笺风格：当前项外面的一笔手绘圈，切换时现场画出来
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function inkRing() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 40 40');
+  svg.setAttribute('class', 'ink-ring');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = '<path pathLength="100" d="M22.5 4.6C32.4 4 37.6 12.2 36.6 21.4C35.6 31 26.8 36.4 17.6 35C8.6 33.6 3.4 25.6 4.9 16.6C6.3 8.6 13.6 3.9 25.2 6.8"/>';
+  return svg;
+}
+function inkHost(child) {
+  const host = el('span', 'ink-host');
+  host.append(child, inkRing());
+  return host;
+}
+// 拉长的椭圆圈，像在纸上圈出一个词（免打扰时段）
+function inkOval() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 150 32');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('class', 'ink-ring ink-oval');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = '<path pathLength="100" vector-effect="non-scaling-stroke" d="M84 3.2C123 2.4 147.5 8.4 146.4 16.2S118 29.6 75 29.6S3.4 25.2 4.2 16.4S31 2.2 94 5.4"/>';
+  return svg;
+}
+// 下划一笔（与平台标签同款），表示「当前就是这一项」
+function inkLine() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 100 8');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('class', 'ink-ring ink-line');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = '<path pathLength="100" vector-effect="non-scaling-stroke" d="M3 5.2C22 3.4 46 2.6 70 3.6S93 5 97 3.4"/>';
+  return svg;
+}
+// 手写的勾，用在勾选框里
+function inkCheck() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 20 16');
+  svg.setAttribute('class', 'ink-ring ink-check');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = '<path pathLength="100" d="M2.5 8.6L7.4 13.6L18 2.2"/>';
+  return svg;
+}
+// 提醒规则页上次渲染时的选择，用来判断哪一项是刚改的、需要现场画一笔
+const RULE_INK = new WeakMap();
+function drawInkRing(host) {
+  const ring = host?.querySelector('.ink-ring');
+  if (!ring) return;
+  ring.classList.remove('draw');
+  void ring.getBoundingClientRect();
+  ring.classList.add('draw');
+}
+// 标题旁很淡的线描小图，笔触和首页的月亮一致
+const LINE_ART = {
+  pen: '<path d="M8 32L30 10l8 8-22 22"/><path d="M30 10l6-6 8 8-6 6"/><path class="line-art-accent" d="M44 26l1.6-4 1.6 4 4 1.6-4 1.6-1.6 4-1.6-4-4-1.6z"/>',
+  bell: '<path d="M24 7c-6.6 0-10 5.2-10 11v7.6L10.6 30h26.8L34 25.6V18c0-5.8-3.4-11-10-11z"/><path d="M20.6 34c1.2 2.4 5.6 2.4 6.8 0"/><path class="line-art-accent" d="M42 6l1.4 3.4L47 11l-3.6 1.4L42 16l-1.4-3.6L37 11l3.6-1.6z"/>',
+  key: '<circle cx="15" cy="20" r="8.5"/><circle cx="15" cy="20" r="2.8"/><path d="M23.5 20H50M42 20v6M47 20v4"/><path class="line-art-accent" d="M6 6l1.4 3.4L11 11 7.4 12.4 6 16l-1.4-3.6L1 11l3.6-1.6z"/>',
+};
+function lineArt(kind, cls = '') {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 54 44');
+  svg.setAttribute('class', ('line-art ' + cls).trim());
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = LINE_ART[kind] || '';
   return svg;
 }
 function spark(cls = 'spark') {
@@ -226,52 +295,13 @@ function splitMessage(text) {
   return m ? [m[1], m[2]] : [text, ''];
 }
 const TOAST_LIFE = {error: 8000, warn: 5500, ok: 3200, '': 3200};
+// 通知从灵动岛里弹出（取代原来的底部 toast）；调用方式不变。
 function toast(message, tone = '', opts = {}) {
-  const box = $('#toasts');
-  // The same message twice in a row replaces the first instead of stacking.
-  for (const old of box.children) if (old.dataset.message === message) old.remove();
   const [title, detail] = opts.title ? [opts.title, opts.detail || ''] : splitMessage(message);
-  const t = el('div', 'toast ' + tone), mark = el('span', 'toast-mark'), body = el('div', 'toast-body');
-  t.dataset.message = message;
-  t.setAttribute('role', tone === 'error' ? 'alert' : 'status');
-  mark.append(icon(tone === 'error' ? 'xcircle' : tone === 'warn' ? 'alert' : 'check'));
-  body.append(el('div', 'toast-title', title));
-  if (detail) body.append(el('div', 'toast-detail', detail));
-  t.append(mark, body);
-  let remaining = opts.duration || TOAST_LIFE[tone] || 3200, started = 0, timer = 0, gone = false;
-  const dismiss = () => {
-    if (gone) return;
-    gone = true; clearTimeout(timer);
-    t.style.maxHeight = t.offsetHeight + 'px';
-    requestAnimationFrame(() => { t.classList.add('leaving'); t.style.maxHeight = '0px'; });
-    setTimeout(() => t.remove(), 260);
-  };
-  if (opts.action) {
-    const act = btn(opts.action.label, 'btn-sm toast-action', () => { dismiss(); opts.action.onClick(); });
-    t.append(act);
-  }
-  if (tone === 'error' || tone === 'warn' || opts.action) {
-    const x = el('button', 'toast-x');
-    x.type = 'button';
-    x.setAttribute('aria-label', '关闭提示');
-    x.append(icon('x'));
-    x.onclick = dismiss;
-    t.append(x);
-  }
-  // The countdown hairline and the dismiss timer pause together while hovered.
-  const bar = el('i', 'toast-timer');
-  bar.style.animationDuration = remaining + 'ms';
-  t.append(bar);
-  const run = () => { started = Date.now(); timer = setTimeout(dismiss, remaining); t.classList.remove('paused'); };
-  const hold = () => { if (gone || !started) return; clearTimeout(timer); remaining -= Date.now() - started; started = 0; t.classList.add('paused'); };
-  t.addEventListener('mouseenter', hold);
-  t.addEventListener('focusin', hold);
-  t.addEventListener('mouseleave', () => { if (!gone && !started && !t.matches(':focus-within')) run(); });
-  t.addEventListener('focusout', () => { if (!gone && !started && !t.matches(':hover')) run(); });
-  box.append(t);
-  while (box.children.length > 3) box.firstChild.remove();
-  run();
+  return window.Island?.notify({message, tone, title, detail, action: opts.action, duration: opts.duration || TOAST_LIFE[tone] || 3200,
+    panel: opts.panel, open: opts.open, panelWidth: opts.panelWidth});
 }
+window.Island?.init({icon});
 async function api(url, data, raw = false) {
   const opts = {credentials: 'same-origin', cache: 'no-store'};
   if (data !== undefined) {
@@ -337,7 +367,11 @@ function due(r) {
     return {text: '截止时间待核实', short: '截止待核实', tone: 'unknown'};
   }
   const diff = d - Date.now();
-  if (diff <= 0) return {text: stamp(r.deadline) + ' 已截止', short: dayLabel(d) + '截止', tone: 'past'};
+  if (diff <= 0) {
+    // An active record past its deadline is still open (redo or late submission).
+    if (r.group === 'active') return {text: stamp(r.deadline) + ' 已截止，仍可补交', short: '可补交', tone: 'urgent'};
+    return {text: stamp(r.deadline) + ' 已截止', short: dayLabel(d) + '截止', tone: 'past'};
+  }
   const tone = diff < 864e5 ? 'urgent' : diff < 3 * 864e5 ? 'soon' : '';
   return {text: stamp(r.deadline) + ' 截止', short: stamp(r.deadline), tone, left: left(diff)};
 }
@@ -379,18 +413,28 @@ function matchesSub(r, id) {
   }
   return true;
 }
+// Most urgent first: what is still due comes before what has already passed.
+const SECTION_ORDER = ['24 小时内截止', '退回待重做', '3 天内截止', '一周内截止', '更晚截止', '不限截止时间', '尚未开放', '已过期 · 可补交'];
+function isPastDue(r) { return sectionOf(r) === '已过期 · 可补交'; }
 function sorter(group) {
   return (a, b) => {
     const x = a.deadline || '', y = b.deadline || '';
     if (group === 'history') return y.localeCompare(x);
+    if (group === 'active') {
+      const sa = SECTION_ORDER.indexOf(sectionOf(a)), sb = SECTION_ORDER.indexOf(sectionOf(b));
+      if (sa !== sb) return sa - sb;
+      // Among passed ones, the most recently passed is the most relevant.
+      if (isPastDue(a)) return y.localeCompare(x);
+    }
     return (x || '9999').localeCompare(y || '9999');
   };
 }
 function sectionOf(r) {
   if (r.lifecycle_status === 'overdue_open' || r.availability === 'overdue_open') return '已过期 · 可补交';
   if (r.lifecycle_status === 'not_started' || r.status === 'not_started') return '尚未开放';
-  if (r.lifecycle_status === 'redo') return '退回待重做';
   const d = parseDate(r.deadline);
+  if (d && d <= Date.now()) return '已过期 · 可补交';
+  if (r.lifecycle_status === 'redo') return '退回待重做';
   if (!d) return '不限截止时间';
   const diff = d - Date.now();
   if (diff < 864e5) return '24 小时内截止';
@@ -661,27 +705,44 @@ function syncTabsAndFilters() {
   $('#due-filter').value = S.dueFilter;
   $('#progress-filter').classList.toggle('on', S.progressFilter !== 'all');
   $('#due-filter').classList.toggle('on', S.dueFilter !== 'all');
+  fitSelect($('#progress-filter')); fitSelect($('#due-filter'));
   const subs = SUBS[S.group], box = $('#subfilters'), subFold = $('#subfilters-fold');
   const subOpen = !!(subs && S.loaded);
   if (subFold) {
     subFold.classList.toggle('open', subOpen);
     subFold.setAttribute('aria-hidden', String(!subOpen));
   }
+  if (!subs) S.subInkKey = null;  // 离开有子筛选的分组：回来时直接显示，不重画
   if (box) {
     box.hidden = false;
     if (subs) {
       box.replaceChildren();
       const inGroup = S.records.filter(r => r.group === S.group);
+      // 当前子分组下面划一笔；只有在同一分组里刚切换时才现场画出来
+      const subKey = S.group + ':' + S.sub;
+      const drawSub = S.subInkKey && S.subInkKey !== subKey && S.subInkKey.startsWith(S.group + ':') && !REDUCED_MOTION();
+      S.subInkKey = subKey;
       for (const [id, label] of subs) {
         const chip = el('button', 'chip', label);
         chip.type = 'button';
         chip.append(el('span', 'n', String(inGroup.filter(r => matchesSub(r, id)).length)));
         chip.setAttribute('aria-pressed', String(S.sub === id));
+        if (S.sub === id) { const line = inkLine(); chip.append(line); if (drawSub) line.classList.add('draw'); }
         chip.onclick = () => { S.sub = id; S.filterEnter = true; renderList(); };
         box.append(chip);
       }
     }
   }
+}
+// 下拉框只占当前选中文字的宽度，下划线和箭头才能贴着文字
+const FIT_CANVAS = document.createElement('canvas').getContext('2d');
+function fitSelect(sel) {
+  if (!sel) return;
+  const cs = getComputedStyle(sel), opt = sel.options[sel.selectedIndex];
+  if (!opt || !cs.fontSize) return;
+  FIT_CANVAS.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+  sel.style.width = Math.ceil(FIT_CANVAS.measureText(opt.textContent).width + pad + 2) + 'px';
 }
 function transitionToGroup(next) {
   if (!next || next === S.group) return;
@@ -760,33 +821,6 @@ function renderList() {
     (S.group !== 'active' || S.progressFilter === 'all' || progressFor(r).state === S.progressFilter) &&
     (!dueKeys || dueKeys.has(r.key))).sort(sorter(S.group));
   const hasFilter = !!(qLower || S.sub !== 'all' || (S.group === 'active' && (S.progressFilter !== 'all' || S.dueFilter !== 'all')));
-  const metaBox = $('#search-meta');
-  if (metaBox) {
-    metaBox.hidden = !hasFilter;
-    if (hasFilter) {
-      let countEl = metaBox.querySelector('.search-count');
-      if (!countEl) {
-        metaBox.replaceChildren(
-          countEl = el('span', 'search-count', `已找到 ${items.length} 项`),
-          btn('清除筛选', 'search-clear', () => {
-            $('#search').value = '';
-            S.sub = 'all'; S.progressFilter = S.dueFilter = 'all';
-            S.filterEnter = true;
-            renderList();
-            $('#search').focus();
-          })
-        );
-      } else {
-        countEl.textContent = `已找到 ${items.length} 项`;
-      }
-      if (S.prevFilterCount !== items.length) {
-        S.prevFilterCount = items.length;
-        restartAnim(countEl, 'bump');
-      }
-    } else {
-      S.prevFilterCount = -1;
-    }
-  }
   if (!items.length) {
     sel.style.opacity = '0';
     const emptyNode = listEmpty(qLower, match);
@@ -929,11 +963,15 @@ function listItem(r, idx = 0, firstIn = false, tabDir = 0, filterEnter = false, 
     b.style.setProperty('--i', String(idx));
   }
   b.title = `${r.course || '未命名课程'}\n${r.title || '未命名作业'}`;
+  // 作业标题为主、课程（带颜色点）为辅；待完成作业的剩余时间放在右上角。
   const titleEl = el('span', 'item-title');
   if (addedAge < FRESH_MS) titleEl.prepend(el('span', 'new-badge', '新'));
-  appendHighlighted(titleEl, r.course || '未命名课程', query);
-  const subEl = el('span', 'item-sub');
-  appendHighlighted(subEl, r.title || '未命名作业', query);
+  appendHighlighted(titleEl, r.title || '未命名作业', query);
+  const subEl = el('span', 'item-sub'), dot = el('i', 'course-dot');
+  dot.style.background = courseColor(r.course);
+  const courseText = el('span');
+  appendHighlighted(courseText, r.course || '未命名课程', query);
+  subEl.append(dot, courseText);
   b.append(titleEl, subEl);
   const foot = el('span', 'item-foot');
   if (r.group === 'review') {
@@ -941,7 +979,9 @@ function listItem(r, idx = 0, firstIn = false, tabDir = 0, filterEnter = false, 
   } else if (r.group === 'history') {
     foot.append(el('span', 'flag', statusInfo(r).label), dueTag(r, true));
   } else {
-    foot.append(dueTag(r));
+    const leftText = d.left ? d.left.replace('还剩 ', '').replace(/ \d+ (小时|分)$/, '') : d.short;
+    b.classList.add('has-left');
+    b.append(el('span', 'item-left ' + d.tone, leftText));
     if (S.watchingSub.get(r.key)?.state === 'unsubmitted') {
       foot.append(el('span', 'flag warn warn-blink', '未提交'));
     }
@@ -1242,11 +1282,85 @@ function renderReminderRow() {
 function ensureRefreshDom(btnNode) {
   if (!btnNode || btnNode.dataset.rfInit) return;
   btnNode.dataset.rfInit = '1';
-  const fill = el('span', 'rf-fill');
-  const ic = el('span', 'rf-ic');
-  const tx = el('span', 'rf-tx', '刷新全部');
-  const cnt = el('span', 'rf-count');
-  btnNode.replaceChildren(fill, ic, tx, cnt);
+  const NS = 'http://www.w3.org/2000/svg';
+  const wave = (cls, period, amp) => {
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('class', 'rf-wave ' + cls);
+    svg.setAttribute('viewBox', '0 0 640 10');
+    svg.setAttribute('aria-hidden', 'true');
+    let d = `M0 5 Q${period / 4} ${5 - amp} ${period / 2} 5`;
+    for (let x = period; x <= 640; x += period / 2) d += ` T${x} 5`;
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', d + ' V10 H0Z');
+    svg.append(path);
+    return svg;
+  };
+  const liq = el('span', 'rf-liq');
+  liq.append(wave('rf-wave-back', 60, 5), wave('rf-wave-front', 80, 4), el('span', 'rf-liq-body'));
+  for (let i = 0; i < 3; i++) liq.append(el('span', 'rf-bub'));
+  const row = () => [el('span', 'rf-ic'), el('span', 'rf-tx', '刷新全部'), el('span', 'rf-count')];
+  const inv = el('span', 'rf-inv');
+  inv.setAttribute('aria-hidden', 'true');
+  inv.append(...row());
+  btnNode.replaceChildren(liq, ...row(), inv);
+}
+// 两行文字（普通 + 液面下的反白）一起换，切换时模糊淡出再淡入
+function rfSetText(btnNode, label, count, animate) {
+  const txs = btnNode.querySelectorAll('.rf-tx'), cnts = btnNode.querySelectorAll('.rf-count');
+  if (txs[0].textContent === label) {
+    cnts.forEach(n => { if (n.textContent !== count) n.textContent = count; });
+    return;
+  }
+  if (!animate || REDUCED_MOTION()) {
+    txs.forEach(n => { n.textContent = label; });
+    cnts.forEach(n => { n.textContent = count; });
+    return;
+  }
+  const token = (btnNode._rfTextToken || 0) + 1;
+  btnNode._rfTextToken = token;
+  const nodes = [...txs, ...cnts];
+  nodes.forEach(n => n.animate([{opacity: 1, filter: 'blur(0)', transform: 'none'}, {opacity: 0, filter: 'blur(3px)', transform: 'translateY(-5px)'}], {duration: 200, easing: 'ease-in', fill: 'forwards'}));
+  setTimeout(() => {
+    if (btnNode._rfTextToken !== token) return;
+    txs.forEach(n => { n.textContent = label; });
+    cnts.forEach(n => { n.textContent = count; });
+    nodes.forEach(n => {
+      n.getAnimations().forEach(x => x.cancel());
+      n.animate([{opacity: 0, filter: 'blur(3px)', transform: 'translateY(5px)'}, {opacity: 1, filter: 'blur(0)', transform: 'none'}], {duration: 340, easing: 'cubic-bezier(.2,.8,.2,1)'});
+    });
+  }, 200);
+}
+// 图标：开始时由慢到快转起来，结束时减速停回原位
+function rfSpinStart(btnNode) {
+  if (btnNode._rfSpin || REDUCED_MOTION()) return;
+  const anims = [...btnNode.querySelectorAll('.rf-ic')].map(n => n.animate([{transform: 'rotate(0deg)'}, {transform: 'rotate(360deg)'}], {duration: 1000, iterations: Infinity}));
+  let rate = 0.15;
+  anims.forEach(a => { a.playbackRate = rate; });
+  const ramp = setInterval(() => {
+    rate = Math.min(1, rate + 0.12);
+    anims.forEach(a => { a.playbackRate = rate; });
+    if (rate >= 1) clearInterval(ramp);
+  }, 90);
+  btnNode._rfSpin = {anims, ramp};
+}
+function rfSpinStop(btnNode) {
+  const sp = btnNode._rfSpin;
+  if (!sp) return;
+  btnNode._rfSpin = null;
+  clearInterval(sp.ramp);
+  sp.anims.forEach(a => {
+    const deg = ((a.currentTime || 0) % 1000) / 1000 * 360;
+    const node = a.effect.target;
+    a.cancel();
+    node.animate([{transform: `rotate(${deg}deg)`}, {transform: 'rotate(360deg)'}], {duration: 900, easing: 'cubic-bezier(.15,.7,.3,1)'});
+  });
+}
+function rfSetIcon(btnNode, key, cls = '') {
+  btnNode.querySelectorAll('.rf-ic').forEach(n => {
+    if (n.dataset.icon === key + cls) return;
+    n.dataset.icon = key + cls;
+    n.replaceChildren(icon(key, cls));
+  });
 }
 function parseRefreshProgress() {
   const msg = S.job.message && S.job.message !== '正在处理…' ? S.job.message : '';
@@ -1332,59 +1446,53 @@ function renderRefreshButton(refreshing) {
   const refresh = $('#refresh');
   if (!refresh) return;
   ensureRefreshDom(refresh);
-  const fill = refresh.querySelector('.rf-fill');
-  const ic = refresh.querySelector('.rf-ic');
-  const tx = refresh.querySelector('.rf-tx');
-  const cnt = refresh.querySelector('.rf-count');
   const badge = $('#sync-badge');
+  const setLevel = v => refresh.style.setProperty('--rf-lv', Math.max(0, Math.min(1, v)).toFixed(3));
 
   if (refreshing) {
     if (S.refreshUi.finTimer) { clearTimeout(S.refreshUi.finTimer); S.refreshUi.finTimer = null; }
+    clearTimeout(refresh._rfDrainTimer);
     S.refreshUi.phase = 'busy';
     const info = parseRefreshProgress();
     S.refreshUi.pct = info.pct;
     S.refreshUi.course = info.course;
     S.refreshUi.countText = info.countText;
     refresh.classList.add('is-busy');
-    refresh.classList.remove('fin', 'fin-warn');
-    if (fill) fill.style.transform = `scaleX(${info.pct.toFixed(3)})`;
-    if (ic.dataset.icon !== 'skel-build') {
-      ic.dataset.icon = 'skel-build';
-      const bars = el('span', 'rf-mbars');
-      bars.append(el('i'), el('i'), el('i'));
-      ic.replaceChildren(bars);
-    }
-    if (tx.textContent !== info.label) tx.textContent = info.label;
-    if (cnt.textContent !== info.countText) cnt.textContent = info.countText;
+    refresh.classList.remove('fin', 'fin-warn', 'rf-drain');
+    rfSetIcon(refresh, 'refresh');
+    rfSpinStart(refresh);
+    setLevel(info.pct);
+    rfSetText(refresh, info.label, info.countText, true);
     if (badge) badge.hidden = true;
     skelReveal(info);
     return;
   }
 
   if (S.refreshUi.phase === 'fin') {
-    refresh.classList.remove('is-busy');
+    refresh.classList.remove('is-busy', 'rf-drain');
     refresh.classList.add('fin');
     refresh.classList.toggle('fin-warn', S.refreshUi.finTone === 'warn');
-    if (fill) fill.style.transform = 'scaleX(1)';
-    const iconKey = S.refreshUi.finTone === 'warn' ? 'alert' : 'check';
-    if (ic.dataset.icon !== iconKey) { ic.dataset.icon = iconKey; ic.replaceChildren(icon(iconKey)); }
-    if (tx.textContent !== S.refreshUi.finLabel) tx.textContent = S.refreshUi.finLabel;
-    if (cnt.textContent !== '') cnt.textContent = '';
+    rfSpinStop(refresh);
+    setLevel(1);
+    rfSetText(refresh, S.refreshUi.finLabel, '', true);
     if (badge) badge.hidden = true;
     return;
   }
 
-  refresh.classList.remove('is-busy', 'fin', 'fin-warn');
+  // 回到平时：液面退去、图标停稳、白底和边框淡出、文字换回
+  const wasActive = refresh.classList.contains('is-busy') || refresh.classList.contains('fin');
+  if (wasActive) {
+    refresh.classList.add('rf-drain');
+    clearTimeout(refresh._rfDrainTimer);
+    refresh._rfDrainTimer = setTimeout(() => refresh.classList.remove('rf-drain', 'fin-warn'), 1300);
+  }
+  refresh.classList.remove('is-busy', 'fin');
+  rfSpinStop(refresh);
   S.refreshUi.pct = 0;
   S.refreshUi.course = '';
-  if (fill) fill.style.transform = 'scaleX(0)';
-  const idleIcon = !refreshing && S.waveState === 'settle' ? 'refresh-settle' : 'refresh';
-  if (ic.dataset.icon !== idleIcon) {
-    ic.dataset.icon = idleIcon;
-    ic.replaceChildren(icon('refresh', S.waveState === 'settle' ? 'settle' : ''));
-  }
-  if (tx.textContent !== '刷新全部') tx.textContent = '刷新全部';
-  if (cnt.textContent !== '') cnt.textContent = '';
+  setLevel(0);
+  if (!wasActive) rfSetIcon(refresh, 'refresh', S.waveState === 'settle' ? 'settle' : '');
+  rfSetText(refresh, '刷新全部', '', wasActive);
   if (badge) badge.hidden = false;
 }
 function finishRefreshButton(label, tone = 'ok', holdMs = 1900) {
@@ -1402,29 +1510,28 @@ function finishRefreshButton(label, tone = 'ok', holdMs = 1900) {
     }
   }, holdMs);
 }
-function renderDiffRibbon() {
-  const slot = $('#diff-ribbon-slot');
-  if (!slot) return;
-  const d = S.diffRibbon;
-  if (!d) {
-    slot.classList.remove('open');
-    slot.replaceChildren();
-    return;
-  }
-  const parts = [];
-  if (d.added) parts.push(`+${d.added} 新增`);
-  if (d.deadlineChanged) parts.push(`${d.deadlineChanged} 改期`);
-  if (d.archived) parts.push(`${d.archived} 已归档`);
-  if (d.otherChanged) parts.push(`${d.otherChanged} 状态更新`);
-  if (d.partial && !parts.length) parts.push('部分课程同步受限');
-  const box = el('div', 'ribbon on' + (d.partial ? ' warn' : ''));
-  const dot = el('span', 'rib-dot');
-  const txt = el('span', 'rib-txt', (d.partial ? '部分同步 · ' : '刚刚更新 · ') + (parts.join(' · ') || '列表已同步'));
-  const close = btn('', 'rib-x', () => { S.diffRibbon = null; renderDiffRibbon(); }, 'x');
-  close.setAttribute('aria-label', '关闭更新摘要');
-  box.append(dot, txt, close);
-  slot.replaceChildren(box);
-  requestAnimationFrame(() => { if (slot.isConnected && S.diffRibbon) slot.classList.add('open'); });
+// 刷新完成的变化摘要显示在灵动岛里：平时一行概要，悬停展开看各项数目。
+function refreshNotice(d, partial) {
+  const rows = [['新增', d.added], ['改期', d.deadlineChanged], ['已归档', d.archived], ['状态更新', d.otherChanged]].filter(([, n]) => n);
+  const total = rows.reduce((sum, [, n]) => sum + n, 0);
+  const summary = rows.map(([label, n]) => label === '新增' ? `+${n} 新增` : `${n} ${label}`).join(' · ');
+  toast('', partial ? 'warn' : 'ok', {
+    title: partial ? '部分课程未能同步' : `已更新 ${total} 处`,
+    detail: partial ? (summary ? '其余已更新：' + summary : '其余课程已是最新') : summary,
+    duration: 8000,
+    panel: () => {
+      const box = el('div');
+      if (rows.length) {
+        const tiles = el('div', 'island-tiles');
+        for (const [label, n] of rows) { const t = el('div', 'island-tile'); t.append(el('small', '', label), el('b', '', `${n} 份`)); tiles.append(t); }
+        box.append(tiles);
+      }
+      box.append(el('div', 'island-count-sub', partial
+        ? '有课程这次没能读取，稍后可以再点「刷新全部」；读取失败的课程会单独提示。'
+        : '变化的作业在列表里有标记，几秒后自动淡去。'));
+      return box;
+    },
+  });
 }
 
 function renderSyncLine() {
@@ -1448,7 +1555,6 @@ function renderSyncLine() {
   refresh.title = !S.online ? '网络不可用' : refreshing ? '正在刷新作业…' : S.job.busy ? '请等待当前操作完成' : '更新所有课程的作业列表、截止时间和提交状态';
   $('#assignment-list').classList.toggle('refreshing', refreshing);
   $('#detail').classList.toggle('is-refreshing', refreshing);
-  setRail(S.job.busy);
   renderSyncBadge();
 }
 function syncListWave(refreshing) {
@@ -1489,14 +1595,6 @@ function playRereadIn() {
   });
 }
 
-/* Thin progress rail along the top edge while any job runs. */
-function setRail(on) {
-  const rail = $('#rail');
-  if (on) { rail.className = 'rail on'; rail.hidden = false; return; }
-  if (rail.hidden || !rail.classList.contains('on')) return;
-  rail.className = 'rail finish';
-  setTimeout(() => { if (rail.classList.contains('finish')) rail.hidden = true; }, 600);
-}
 function elapsedText() {
   const s = Math.max(0, Math.floor((Date.now() - (S.jobStart || Date.now())) / 1000));
   return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${pad(s % 60)} 秒`;
@@ -1535,21 +1633,12 @@ function tickElapsed() {
   if (S.job.action === 'refresh' && !S.jobKey) renderRefreshButton(true);
 }
 
-/* ---------- Banners ---------- */
+/* ---------- 灵动岛：状态提示、空闲轮播 ---------- */
 const ACTION_LABEL = {refresh: '正在刷新作业', read: '正在读取题目', open: '正在打开学习通', fill: '正在自动填入', login: '正在登录作业通', ai: 'AI 作答中', 'ai-test': '正在测试 AI 连接'};
-function banner(tone, iconName, title, text, actions = []) {
-  const b = el('div', 'banner ' + tone);
-  b.setAttribute('role', tone === 'danger' ? 'alert' : 'status');
-  b.append(typeof iconName === 'string' ? icon(iconName) : iconName);
-  const body = el('div', 'banner-text');
-  body.append(el('strong', '', title));
-  if (text) body.append(el('span', '', text));
-  b.append(body);
-  if (actions.length) {
-    const box = el('div', 'banner-actions');
-    box.append(...actions);
-    b.append(box);
-  }
+function islandBtn(label, onclick, ghost = false) {
+  const b = el('button', 'island-btn' + (ghost ? ' ghost' : ''), label);
+  b.type = 'button';
+  b.onclick = e => { e.stopPropagation(); onclick(); };
   return b;
 }
 function visibleUpdateWarnings() {
@@ -1568,38 +1657,23 @@ function dismissUpdateWarnings() {
   try { sessionStorage.setItem('homework-update-warning-dismissal', JSON.stringify(warningDismissal)); } catch {}
   renderStatus(true);
 }
-// Banners are reconciled by key: unchanged ones stay untouched (no flicker, an
-// open "查看" list stays open), changed ones are swapped without replaying the
-// entrance animation, and removed ones disappear at once.
-function syncBanners(items) {
-  const box = $('#banners'), old = new Map([...box.children].map(n => [n.dataset.key, n])), nodes = [];
-  for (const {key, sig, build} of items) {
-    let node = old.get(key);
-    if (!node || node.dataset.sig !== sig) {
-      const next = build();
-      next.dataset.key = key;
-      next.dataset.sig = sig;
-      if (node) { next.classList.add('still'); node.replaceWith(next); }
-      node = next;
-    }
-    old.delete(key);
-    nodes.push(node);
-  }
-  old.forEach(n => n.remove());
-  let cursor = box.firstChild;
-  for (const node of nodes) { if (node === cursor) cursor = cursor.nextSibling; else box.insertBefore(node, cursor); }
-}
-function busyBanner() {
+function busySpec() {
   const label = S.job.action === 'refresh' && S.jobKey ? ACTION_LABEL.read : ACTION_LABEL[S.job.action] || '正在处理';
   const detail = S.job.message && S.job.message !== '正在处理…' && S.job.message !== label ? S.job.message : '';
-  const b = banner('busy', spark('icon banner-spark'), label + '…', detail);
-  const slow = el('span', 'slow-hint', '学习通响应较慢，请继续等待。');
-  slow.hidden = Date.now() - S.jobStart <= 40000;
-  b.querySelector('.banner-text').append(slow);
-  const elapsed = el('span', 'banner-meta', '已用 ' + elapsedText());
+  const elapsed = el('span', '', '已用 ' + elapsedText());
   elapsed.dataset.elapsed = '';
-  b.append(elapsed);
-  return b;
+  return {
+    tone: 'clay', icon: icon('loader'), title: label + '…',
+    detail: detail.length <= 18 ? detail : '', meta: elapsed,
+    panel: () => {
+      const box = el('div');
+      box.append(el('div', '', detail || '请稍候，完成后会在这里告诉你。'));
+      const slow = el('div', 'slow-hint', '学习通响应较慢，请继续等待。');
+      slow.hidden = Date.now() - S.jobStart <= 40000;
+      box.append(slow);
+      return box;
+    },
+  };
 }
 // Technical failures (TLS drops, timeouts, raw markers) mapped to a plain
 // reason and one next step. Order matters: the first match wins.
@@ -1617,12 +1691,16 @@ function explainError(text) {
   const raw = String(text || '').trim();
   const cut = raw.indexOf('：');
   const course = cut > 0 && cut <= 40 && !/[:\[]/.test(raw.slice(0, cut)) ? raw.slice(0, cut) : '';
-  const detail = course ? raw.slice(cut + 1) : raw;
+  let detail = course ? raw.slice(cut + 1) : raw;
+  // Read failures end with 【作业标题】 so the user can tell which assignment failed.
+  const titled = detail.match(/【([^【】]{1,120})】$/);
+  const title = titled ? titled[1] : '';
+  if (titled) detail = detail.slice(0, titled.index);
   let kind = ERROR_KINDS.find(k => k.test.test(detail));
   if (kind && kind.reason === '需要重新登录' && (S.auth?.unreachable || []).includes('school') && !/chaoxing\.com/.test(detail)) {
     kind = ERROR_KINDS[0];
   }
-  return {course, reason: kind ? kind.reason : detail, hint: kind ? kind.hint : ''};
+  return {course, title, reason: kind ? kind.reason : detail, hint: kind ? kind.hint : ''};
 }
 function explainText(text) {
   const e = explainError(text);
@@ -1632,70 +1710,293 @@ function groupWarnings(warnings) {
   const groups = new Map();
   for (const w of warnings) {
     const e = explainError(w);
-    const g = groups.get(e.reason) || {reason: e.reason, hint: e.hint, courses: new Set(), count: 0};
+    const g = groups.get(e.reason) || {reason: e.reason, hint: e.hint, courses: new Set(), items: new Set(), count: 0};
     g.count++;
     if (e.course) g.courses.add(e.course);
+    if (e.course || e.title) g.items.add(e.title ? `${e.course ? e.course + ' / ' : ''}${e.title}` : e.course);
     groups.set(e.reason, g);
   }
   return [...groups.values()].sort((a, b) => b.count - a.count);
 }
-function warningsBanner(warnings) {
-  const b = el('div', 'banner warn');
-  b.append(icon('alert'));
-  const d = el('details', 'banner-text');
+function warningsSpec(warnings) {
   const groups = groupWarnings(warnings);
-  d.append(el('summary', '', groups.length === 1
-    ? `上次更新有 ${warnings.length} 项未读取成功：${groups[0].reason}`
-    : `上次更新有 ${warnings.length} 项未读取成功，涉及 ${groups.length} 种原因`));
-  const ul = el('ul', 'warn-groups');
-  for (const g of groups) {
-    const li = el('li');
-    const courses = [...g.courses];
-    const where = courses.length ? `（${courses.slice(0, 3).join('、')}${courses.length > 3 ? ` 等 ${courses.length} 门课` : ''}）` : '';
-    li.append(el('strong', '', g.reason + where));
-    if (g.hint) li.append(el('span', 'warn-hint', g.hint));
-    ul.append(li);
-  }
-  d.append(ul);
-  b.append(d);
-  const actions = el('div', 'banner-actions');
-  const close = btn('关闭', 'btn-sm btn-ghost', () => {
-    if (!REDUCED_MOTION()) {
-      const r = b.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        const ghost = b.cloneNode(true);
-        const host = mountGhost(ghost, { left: r.left, top: r.top, width: r.width, height: r.height, z: 32, bg: 'transparent', radius: '10px' });
-        host.animate([
-          { height: r.height + 'px', opacity: 1, transform: 'scaleY(1)' },
-          { height: '0px', opacity: 0, transform: 'scaleY(.92)' }
-        ], { duration: 240, easing: 'cubic-bezier(.4, 0, .2, 1)', fill: 'forwards' }).finished.then(() => host.remove());
+  const closeBtn = islandBtn('关闭', dismissUpdateWarnings, true);
+  closeBtn.setAttribute('aria-label', '关闭本次读取失败提示');
+  return {
+    tone: 'warn', icon: icon('alert'),
+    title: `${warnings.length} 项未读取成功`,
+    detail: groups.length === 1 ? groups[0].reason : `涉及 ${groups.length} 种原因`,
+    actions: [closeBtn],
+    // 完整的原因和课程也写进读屏文字，紧凑态下读屏软件同样能读到。
+    srText: groups.map(g => {
+      const courses = [...g.courses];
+      return g.reason + (courses.length ? `（${courses.slice(0, 3).join('、')}${courses.length > 3 ? ` 等 ${courses.length} 门课` : ''}）` : '');
+    }).join('；'),
+    panel: () => {
+      const ul = el('ul', 'warn-groups');
+      for (const g of groups) {
+        const li = el('li');
+        const courses = [...g.courses];
+        const items = [...g.items];
+        const hasTitles = items.some(x => !g.courses.has(x));
+        const where = !hasTitles && courses.length ? `（${courses.slice(0, 3).join('、')}${courses.length > 3 ? ` 等 ${courses.length} 门课` : ''}）` : '';
+        li.append(el('strong', '', g.reason + where));
+        if (hasTitles) {
+          const sub = el('ul', 'warn-items');
+          for (const x of items) sub.append(el('li', '', x));
+          li.append(sub);
+        }
+        if (g.hint) li.append(el('span', 'warn-hint', g.hint));
+        ul.append(li);
       }
-    }
-    dismissUpdateWarnings();
-  }, 'x');
-  close.setAttribute('aria-label', '关闭本次读取失败提示');
-  actions.append(close);
-  b.append(actions);
-  return b;
+      const box = el('div');
+      box.append(ul);
+      return box;
+    },
+  };
 }
+function retrySave() {
+  flush(S.key).then(() => toast('已保存', 'ok')).catch(e => toast('仍未保存：' + e.message + '。请检查助手是否仍在运行。', 'error'));
+}
+// 状态按优先级排列：断线 > 网络不可用 > 保存失败 > 登录失效 > 正在处理 > 读取失败汇总。
+// 都没有时岛显示空闲轮播（renderIdle）。
 function renderBanners() {
+  if (!window.Island) return;
   const items = [];
-  if (S.serverLost) items.push({key: 'lost', sig: '', build: () => banner('danger', 'alert', '与助手的连接已中断', '已写的答案保存在本机，正在尝试重新连接；长时间没有恢复时，请重新打开助手。')});
-  if (!S.online) items.push({key: 'offline', sig: '', build: () => banner('warn', 'offline', '网络不可用', '可以继续作答，刷新和填入需要联网。')});
+  if (S.serverLost) items.push({key: 'lost', sig: '', build: () => ({
+    tone: 'danger', icon: icon('offline'), title: '与助手的连接已中断', detail: '答案已存本机，正在重新连接',
+    block: true, shake: true, alert: true,
+    panel: () => el('div', '', '已写的答案保存在本机，正在尝试重新连接；长时间没有恢复时，请重新打开助手。'),
+  })});
+  if (!S.online) items.push({key: 'offline', sig: '', build: () => ({tone: 'warn', icon: icon('offline'), title: '网络不可用', detail: '可以继续作答，刷新和填入需要联网'})});
+  if (S.key && record()?.group !== 'history' && saveText(S.key)[0] === 'failed') {
+    items.push({key: 'save', sig: '', build: () => ({tone: 'danger', icon: icon('alert'), title: '答案未能保存', detail: '已暂存在浏览器，会自动重试', alert: true, actions: [islandBtn('重试', retrySave)]})});
+  }
   const a = S.auth;
-  // Home and sidebar already show the login entry; the banner is for open assignments.
+  // Home and sidebar already show the login entry; the island is for open assignments.
   if (S.key && a && a.state === 'login_required' && !(S.job.busy && S.job.action === 'login')) {
     const ever = everLoggedIn();
-    items.push({key: 'login', sig: String(ever), build: () => banner('login', 'lock', ever ? '登录已失效' : '尚未登录', '登录后才能读取题目和填入答案。', [btn('登录作业通', 'btn-sm btn-primary', openLogin)])});
+    items.push({key: 'login', sig: String(ever), build: () => ({tone: 'clay', icon: icon('lock'), title: ever ? '登录已失效' : '尚未登录', detail: '登录后才能读取题目和填入答案', large: true, actions: [islandBtn('登录', openLogin)]})});
   }
-  if (S.job.busy && S.job.action !== 'login' && S.job.action !== 'refresh') {
-    items.push({key: 'busy', sig: [S.job.action, S.jobKey, S.job.message].join('|'), build: busyBanner});
-  }
+  if (S.job.busy) items.push({key: 'busy', sig: [S.job.action, S.jobKey, S.job.message].join('|'), build: busySpec});
+  items.push(...recordIssueItems());
   const warnings = visibleUpdateWarnings();
-  if (warnings.length && S.loaded && !S.job.busy) {
-    items.push({key: 'warnings', sig: JSON.stringify(warnings), build: () => warningsBanner(warnings)});
+  // 打开一份待完成作业时，岛留给这份作业的倒计时，不显示全局的读取失败汇总。
+  const onDetail = S.key && record() && record().group !== 'history';
+  if (warnings.length && S.loaded && !S.job.busy && !onDetail) {
+    items.push({key: 'warnings', sig: JSON.stringify(warnings), build: () => warningsSpec(warnings)});
   }
-  syncBanners(items);
+  Island.setStatus(items);
+}
+// 当前打开的作业需要处理的提示，作为灵动岛状态显示：
+// 读取失败 / 平台需要重新登录 > 信息待核实 > 题目可能不完整 > 建议重新读取。
+function recordIssueItems() {
+  const r = record();
+  if (!r || r.group === 'history') return [];
+  const items = [];
+  if (r.content_error) {
+    const login = /需要重新登录|LOGIN_REQUIRED/.test(r.content_error);
+    if (!(login && r.auth_platform && S.auth?.sites?.[r.auth_platform])) {
+      items.push({key: 'rec-error', sig: [r.key, r.content_error, r.auth_platform, S.job.busy, S.online].join('|'), build: () => login
+        ? {tone: 'danger', icon: icon('lock'), title: '该课程的平台需要重新登录', detail: '登录后重新读取题目即可', large: true,
+           actions: [r.auth_platform === 'lab' ? islandBtn('打开作业网页', () => startAction('open', r.key)) : islandBtn('登录', openLogin)]}
+        : {tone: 'danger', icon: icon('alert'), title: '题目读取失败', detail: explainText(r.content_error), large: true,
+           actions: [rereadIslandBtn(r)], panel: () => el('div', '', explainText(r.content_error))}});
+    }
+  }
+  if (r.group === 'review') {
+    const lines = r.review_prompt ? [r.review_prompt] : reviewReasons(r).map(x => x === 'deadline' ? '截止时间不确定，不会计入待完成。' : '无法确认是否已提交。');
+    const needDeadline = !parseDate(r.deadline) && r.deadline_kind !== 'none';
+    items.push({key: 'rec-review', sig: [r.key, lines.join('|'), needDeadline].join('|'), build: () => {
+      const resolve = async (resolution, label) => {
+        try {
+          const keys = [r.key, ...(r.merged_review_keys || [])];
+          await api('/api/assignment-settings', {key: r.key, keys, completed: resolution === 'mark_completed', resolution});
+          await load();
+          toast(label, 'ok');
+        } catch (e) { toast(e.message, 'error'); }
+      };
+      const all = () => {
+        const list = [
+          islandBtn('确认仍需完成', () => resolve('confirm_active', '已确认仍需完成，移入待完成')),
+          islandBtn('标为已完成', () => resolve('mark_completed', '已标为已完成，移入历史'), true),
+          islandBtn('忽略此通知', () => resolve('dismiss_notice', '已忽略此通知'), true),
+        ];
+        if (needDeadline) list.unshift(islandBtn('设置截止时间', () => openAssignmentSettings(r, 'deadline')));
+        return list;
+      };
+      return {
+        tone: 'warn', icon: icon('alert'), title: '信息待核实', detail: lines[0] || '', large: true,
+        panelOwnActions: true,
+        // 紧凑态只放一个主按钮；点一下岛展开，看到完整说明和全部处理方式。
+        actions: [needDeadline ? islandBtn('设置截止时间', () => openAssignmentSettings(r, 'deadline')) : islandBtn('确认仍需完成', () => resolve('confirm_active', '已确认仍需完成，移入待完成'))],
+        panel: () => {
+          const box = el('div');
+          for (const l of lines) box.append(el('div', '', l));
+          const row = el('div', 'island-actions island-actions-wrap');
+          row.append(...all());
+          box.append(row);
+          return box;
+        },
+      };
+    }});
+  }
+  // 题目未能自动提取：紧凑态只说缺什么，悬停展开看尝试过的读取方式、截图和处理按钮。
+  if (!r.questions?.length && r.degradation_card) {
+    const dc = r.degradation_card, missing = dc.missing_fields || [];
+    items.push({key: 'rec-degraded', sig: [r.key, JSON.stringify(dc), S.job.busy, S.online].join('|'), build: () => ({
+      tone: 'warn', icon: icon('alert'), title: '题目未能自动提取',
+      detail: missing.length ? '缺少' + missing.join('、') : '可以重新读取，或到学习通页面作答', large: true,
+      panelOwnActions: true, panelWidth: 440,
+      actions: [rereadIslandBtn(r)],
+      panel: () => {
+        const box = el('div', 'deg-panel');
+        if (missing.length) box.append(el('p', '', '缺少：' + missing.join('、')));
+        if (dc.tried_paths?.length) {
+          box.append(el('p', 'deg-label', '已尝试的读取方式'));
+          const ol = el('ol', 'deg-paths');
+          for (const t of dc.tried_paths) {
+            const li = el('li');
+            li.append(el('span', 'deg-level', t.level || ''), el('span', 'deg-name', t.name || ''));
+            if (t.reason) li.append(el('span', 'deg-reason', t.reason));
+            ol.append(li);
+          }
+          box.append(ol);
+        }
+        if (dc.screenshot_url && /^\/assets\/snap_/.test(dc.screenshot_url)) {
+          const img = el('img', 'deg-snap');
+          img.src = dc.screenshot_url; img.alt = '核心区域截图兜底'; img.loading = 'lazy';
+          box.append(img);
+        }
+        const open = islandBtn('打开学习通页面', () => startAction('open', r.key), true);
+        open.disabled = S.job.busy || !S.online;
+        const reread = islandBtn('重新读取题目', () => startAction('refresh', r.key));
+        reread.disabled = S.job.busy || !S.online;
+        const row = el('div', 'island-actions island-actions-wrap');
+        row.append(reread, open);
+        box.append(row);
+        return box;
+      },
+    })});
+  }
+  const labInfoOnly = '已识别上传字段；具体实验要求和模板请在原网页核对';
+  const rawWarnings = r.source_kind === 'lab_report' && r.content_complete !== false && r.questions?.length
+    ? (r.content_warnings || []).filter(w => w !== labInfoOnly)
+    : (r.content_warnings || []);
+  const issues = [...new Set([...(r.content_complete === false && r.questions?.length ? [`只读取到 ${r.questions.length} 道题，缺失的题目请在学习通完成。`] : []), ...rawWarnings].filter(Boolean))];
+  if (issues.length) {
+    items.push({key: 'rec-issues', sig: [r.key, issues.join('|'), S.job.busy, S.online].join('|'), build: () => ({
+      tone: 'warn', icon: icon('alert'), title: '题目可能不完整', detail: issues[0], large: true, actions: [rereadIslandBtn(r)],
+      panel: () => { const ul = el('ul', 'warn-groups'); for (const x of issues) ul.append(el('li', '', x)); const box = el('div'); box.append(ul); return box; },
+    })});
+  } else if (r.questions?.length && r.content_status && r.content_status !== 'ready') {
+    items.push({key: 'rec-reread', sig: [r.key, r.content_status, S.job.busy, S.online].join('|'), build: () => ({
+      tone: 'neutral', icon: icon('info'), title: '建议重新读取题目', detail: r.content_status, actions: [rereadIslandBtn(r)],
+    })});
+  }
+  return items;
+}
+function progressRingIcon(pct) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 22 22'); svg.setAttribute('width', '22'); svg.setAttribute('height', '22'); svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = `<circle cx="11" cy="11" r="8.5" fill="none" stroke="rgba(31,30,29,.12)" stroke-width="3"/><circle cx="11" cy="11" r="8.5" fill="none" stroke="#c96442" stroke-width="3" stroke-linecap="round" stroke-dasharray="53.4" stroke-dashoffset="${(53.4 * (1 - pct / 100)).toFixed(1)}" transform="rotate(-90 11 11)"/>`;
+  return svg;
+}
+setInterval(() => { if (S.key) renderIdle(); }, 60000);
+function rereadIslandBtn(r) {
+  const b = islandBtn('重新读取', () => startAction('refresh', r.key));
+  b.disabled = S.job.busy || !S.online;
+  return b;
+}
+function nearestDue() {
+  const now = Date.now();
+  const due = S.records.filter(r => r.group === 'active').map(r => [r, parseDate(r.deadline)]).filter(([, d]) => d && d.getTime() > now).sort((x, y) => x[1] - y[1]);
+  if (!due.length) return null;
+  const [, first] = due[0];
+  const today = due.filter(([, d]) => dayLabel(d) === '今天').length;
+  const hours = Math.floor((first.getTime() - now) / 36e5);
+  const left = hours < 1 ? '不到 1 小时' : hours < 48 ? `还剩 ${hours} 小时` : `还剩 ${Math.floor(hours / 24)} 天`;
+  return {
+    title: today ? `今天截止 ${today} 份` : `${dayLabel(first)} ${hm(first)} 截止`,
+    detail: left, urgent: hours < 24, count: due.length,
+    when: dayLabel(first) === '今天' ? hm(first) : dayLabel(first),
+  };
+}
+// 空闲时轮播：当前作答进度、最近截止、上次更新、下次提醒；悬停展开为概览。
+function renderIdle() {
+  if (!window.Island) return;
+  const items = [], r = record();
+  // 详情页：岛只显示这份作业的截止倒计时（常驻），展开为居中的大号倒计时。
+  if (S.key && r && r.group !== 'history') {
+    const d = due(r), p = progressFor(r), dl = parseDate(r.deadline);
+    const title = isPastDue(r) ? '已截止，可补交' : d.left ? d.left.replace(/ \d+ (小时|分)$/, '') : d.short;
+    const mins = dl ? Math.floor((dl - Date.now()) / 6e4) : 0;
+    Island.setIdle([{key: 'deadline', sig: [r.key, title, p.answered, p.total, mins > 0].join('|'), build: () => ({
+      tone: 'neutral', iconBare: true, icon: progressRingIcon(p.total ? p.percentage : 0), title, sticky: true, panelBare: true, panelWidth: 320,
+      panel: () => {
+        const box = el('div', 'island-count');
+        if (dl && mins > 0) {
+          // 实时剩余时间：每秒更新，面板移出页面后停止计时。
+          const big = el('div', 'island-count-big');
+          const pad = n => String(n).padStart(2, '0');
+          let seen = false, timer = 0;
+          const tick = () => {
+            if (box.isConnected) seen = true;
+            else if (seen) { clearInterval(timer); return; }
+            const left = Math.max(0, Math.floor((dl - Date.now()) / 1000));
+            const dd = Math.floor(left / 86400), hh = Math.floor(left % 86400 / 3600), mm = Math.floor(left % 3600 / 60), ss = left % 60;
+            const parts = dd >= 1 ? [[dd, '天'], [pad(hh), '时'], [pad(mm), '分'], [pad(ss), '秒']] : [[pad(hh), '时'], [pad(mm), '分'], [pad(ss), '秒']];
+            big.replaceChildren(...parts.flatMap(([n, u]) => [el('b', '', String(n)), el('small', '', ' ' + u + ' ')]));
+            if (!left) clearInterval(timer);
+          };
+          tick();
+          timer = setInterval(tick, 1000);
+          box.append(big, el('div', 'island-count-sub', `${dl.getMonth() + 1}月${dl.getDate()}日 ${WEEKDAY[dl.getDay()]} ${hm(dl)} 截止`));
+        } else box.append(el('div', 'island-count-sub', d.text));
+        return box;
+      },
+    })}]);
+    return;
+  }
+  if (false) {
+    const p = progressFor(r), [tone, , text] = saveText(S.key);
+    items.push({key: 'progress', sig: [S.key, p.answered, p.total, text].join('|'), build: () => ({
+      tone: p.total && p.answered >= p.total ? 'ok' : 'clay', icon: icon(tone === 'saving' ? 'loader' : 'pen'),
+      title: `已作答 ${p.answered} / ${p.total}`, detail: text,
+    })});
+  }
+  const nearest = S.loaded ? nearestDue() : null;
+  if (nearest) items.push({key: 'due', sig: nearest.title + nearest.detail, build: () => ({tone: nearest.urgent ? 'clay' : 'neutral', icon: icon('clock'), title: nearest.title, detail: nearest.detail})});
+  let updated = '';
+  if (S.loaded) {
+    const d = S.lastSuccess && parseDate(S.lastSuccess);
+    updated = d ? (dayLabel(d) === '今天' ? hm(d) : dayLabel(d) + ' ' + hm(d)) : '';
+    items.push({key: 'updated', sig: updated, build: () => ({tone: 'neutral', icon: icon('refresh'), title: updated ? '更新于 ' + updated : '尚未更新'})});
+  }
+  const slot = S.reminder?.enabled ? reminderSlots(S.reminder)[0] : null;
+  if (slot) items.push({key: 'reminder', sig: slot.day + slot.value, build: () => ({tone: 'neutral', icon: icon('bell'), title: `${slot.day} ${slot.value} 提醒你`})});
+  const active = S.records.filter(x => x.group === 'active').length;
+  Island.setIdle(items, {
+    title: active ? `还有 ${active} 份作业待完成` : '待完成作业都清空了',
+    build: () => {
+      const box = el('div');
+      const tiles = el('div', 'island-tiles');
+      const tile = (label, value) => { const t = el('div', 'island-tile'); t.append(el('small', '', label), el('b', '', value)); tiles.append(t); };
+      tile('最近截止', nearest ? nearest.when : '—');
+      if (S.key && r && r.group !== 'history') { const p = progressFor(r); tile('已作答', `${p.answered} / ${p.total}`); }
+      tile('下次提醒', slot ? `${slot.day === '今天' ? '' : slot.day + ' '}${slot.value}` : S.reminder?.enabled === false ? '已关闭' : '—');
+      tile('上次更新', updated || '—');
+      box.append(tiles);
+      const actions = el('div', 'island-actions');
+      actions.style.marginTop = '8px';
+      actions.style.justifyContent = 'flex-end';
+      const refresh = islandBtn('刷新全部', () => $('#refresh').click());
+      refresh.disabled = S.job.busy || !S.online;
+      actions.append(refresh);
+      box.append(actions);
+      return box;
+    },
+  });
 }
 function renderStatus(force = false) {
   const memo = JSON.stringify([S.job.busy, S.job.action, S.job.message, S.jobKey, S.auth, S.reminder, S.online, S.serverLost, S.loaded, S.lastSuccess, S.lastCheck, S.warnings, warningDismissal, S.key]);
@@ -1705,6 +2006,7 @@ function renderStatus(force = false) {
   renderReminderRow();
   renderSyncLine();
   renderBanners();
+  renderIdle();
   const r = record();
   if (r) renderContentWarning(r);
   window.HomeworkAI?.lockInputs(r);
@@ -1748,8 +2050,8 @@ function renderWelcome() {
   dock.hidden = true;
   dock.replaceChildren();
   setDock(false);
-  $('#top-save').hidden = true;
   $('#crumb').textContent = '首页';
+  renderIdle();
   $('#home-top').hidden = true;
   const detail = $('#detail');
   const active = S.records.filter(r => r.group === 'active').sort(sorter('active'));
@@ -1764,29 +2066,30 @@ function renderWelcome() {
   }
   const animHome = entering || (!S.welcomeAnimated && S.loaded);
   if (S.loaded) { S.welcomeAnimated = true; S.welcomeSig = welcomeSig; }
-  const w = el('div', 'welcome' + (entering ? ' page-in-left' : animHome ? '' : ' no-anim')), greet = el('div', 'greet stg');
-  greet.style.setProperty('--i', '0');
+  const w = el('div', 'welcome tl-home' + (entering ? ' page-in-left' : animHome ? ' tl-anim' : ' no-anim'));
   S.navDir = '';
   const mount = () => { detail.replaceChildren(w); if (entering) staggerView(w, true); };
-  greet.append(spark(), el('h1', '', greeting()));
-  const line = el('p');
+  let stagger = 0;
+  const stg = node => { node.style.setProperty('--i', String(stagger++)); return node; };
+
+  // 头部：问候、概况、快捷筛选；右侧是全部作业的作答进度环。
+  // 头部：问候语是一笔画艺术字（楷体），「好」字收笔后延伸成地平线、远山，连到月亮或太阳。
+  const head = stg(el('div', 'tl-head')), intro = el('div', 'tl-intro');
+  const art = greetingArt(greeting(), animHome && !REDUCED_MOTION());
+  intro.append(art.node);
+  const line = el('p', 'tl-sum');
   if (!S.loaded) line.textContent = S.loadError ? '本地作业读取失败：' + S.loadError : '正在读取本地作业…';
   else if (!S.records.length) line.textContent = '还没有作业记录。';
-  else if (active.length) {
-    line.append(el('b', '', String(active.length)), document.createTextNode(' 项作业待完成'));
-    if (review) line.append(document.createTextNode('，'), el('b', '', String(review)), document.createTextNode(' 项待核实'));
-  } else line.textContent = review ? `待完成作业都清空了，还有 ${review} 项待核实。` : '待完成作业都清空了。';
-  greet.append(line);
-  w.append(greet);
+  intro.append(line);
+  head.append(intro);
+  w.append(head);
 
   if (S.auth?.state === 'login_required') {
     const b = btn('登录作业通', 'btn-primary', openLogin);
     b.disabled = S.job.busy;
-    const c = callout('login', 'lock', everLoggedIn() ? '登录已失效' : '登录作业通', '登录后才能读取作业和填入答案。', b);
-    c.classList.add('stg'); c.style.setProperty('--i', '1');
-    w.append(c);
+    w.append(stg(callout('login', 'lock', everLoggedIn() ? '登录已失效' : '登录作业通', '登录后才能读取作业和填入答案。', b)));
   }
-  if (!S.loaded) { mount(); return; }
+  if (!S.loaded) { mount(); art.play(); return; }
   if (!S.records.length) {
     const empty = el('div', 'empty anim-in'), ic = el('div', 'empty-icon'), row = el('div', 'notice-actions');
     ic.append(icon('inbox'));
@@ -1795,94 +2098,195 @@ function renderWelcome() {
     empty.append(row);
     w.append(empty);
     mount();
+    art.play();
     return;
   }
 
   const summary = overview();
-  const today = active.filter(r => summary.keys.today.includes(r.key));
-  if (today.length) {
-    const first = today[0], d = due(first);
-    const uc = callout('urgent pulse', 'clock', `今天有 ${today.length} 项作业截止`, `${first.course || '未命名课程'} · ${d.left || d.short}`, btn(today.length > 1 ? '查看' : '去完成', 'btn-primary', () => today.length > 1 ? showWorkspaceList('active', 'all', 'today') : select(first.key)));
-    uc.classList.add('stg'); uc.style.setProperty('--i', '1');
-    w.append(uc);
-  }
-  const metrics = el('div', 'metrics stg');
-  metrics.style.setProperty('--i', '2');
-  for (const [key, title, group, range] of [
-    ['today', '今天截止', 'active', 'today'], ['within_3_days', '3 天内截止', 'active', 'within_3_days'],
-    ['within_7_days', '7 天内截止', 'active', 'within_7_days'], ['review', '待核实', 'review', 'all'],
-  ]) {
-    const n = summary.counts[key];
-    const metric = btn('', 'overview-metric' + (!n ? ' zero' : key === 'today' ? ' hot' : key === 'review' ? ' caution' : ''), () => showWorkspaceList(group, 'all', range));
-    metric.dataset.overview = key;
-    const strong = el('strong', '', String(n));
-    if (animHome && n > 0) animateNumber(strong, n, '', true);
-    metric.append(strong, el('span', '', title));
-    metrics.append(metric);
-  }
-  w.append(metrics);
+  // 一句概况，其中的数字可以点击筛选（保留原来统计卡片的功能）。
+  const qlink = (text, key, group, range) => {
+    const q = el('button', 'tl-link' + (key === 'review' ? ' warn' : ''), text);
+    q.type = 'button';
+    q.dataset.overview = key;
+    q.onclick = () => showWorkspaceList(group, 'all', range);
+    return q;
+  };
+  line.append(document.createTextNode(active.length ? `${active.length} 项作业待完成` : '待完成作业都清空了'));
+  const soon = summary.counts.within_3_days, week = summary.counts.within_7_days;
+  if (summary.counts.today) line.append(document.createTextNode('，'), qlink(`今天有 ${summary.counts.today} 项截止`, 'today', 'active', 'today'));
+  else if (soon) line.append(document.createTextNode('，'), qlink(`3 天内有 ${soon} 项截止`, 'within_3_days', 'active', 'within_3_days'));
+  else if (week) line.append(document.createTextNode('，'), qlink(`本周有 ${week} 项截止`, 'within_7_days', 'active', 'within_7_days'));
+  if (review) line.append(document.createTextNode('，'), qlink(`${review} 项待核实`, 'review', 'review', 'all'));
 
-  const progress = el('section', 'panel stg'), head = el('div', 'panel-head');
-  progress.style.setProperty('--i', '3');
-  const {answered, total} = summary.questions, percent = total ? Math.round(answered * 100 / total) : 0;
-  head.append(el('h2', '', '作答进度'), el('span', '', total ? `已写 ${answered} / ${total} 题` : '暂无已读取的题目'));
-  const bar = el('div', 'big-progress'), fill = el('i');
-  if (animHome && percent > 0 && !REDUCED_MOTION()) {
-    fill.style.width = '0%';
-    requestAnimationFrame(() => requestAnimationFrame(() => { if (fill.isConnected) fill.style.width = percent + '%'; }));
-  } else {
-    fill.style.width = percent + '%';
-  }
-  bar.append(fill);
-  const meta = el('div', 'progress-meta'), pctEl = el('b', '', percent + '%');
-  if (animHome && percent > 0) animateNumber(pctEl, percent, '%', true);
-  meta.append(pctEl, el('span', '', '写完后仍需在学习通提交'));
-  const chips = el('div', 'state-chips');
-  for (const [state, label] of Object.entries(HomeworkWorkspace.labels)) {
-    const chip = el('button', 'chip', label);
-    chip.type = 'button';
-    chip.append(el('span', 'n', String(summary.counts[state])));
-    chip.disabled = !summary.counts[state];
-    chip.onclick = () => showWorkspaceList('active', state);
-    chips.append(chip);
-  }
-  progress.append(head, bar, meta, chips);
-  w.append(progress);
-
-  if (active.length) {
-    const panel = el('section', 'panel stg'), ph = el('div', 'panel-head'), list = el('div', 'upcoming');
-    panel.style.setProperty('--i', '4');
-    ph.append(el('h2', '', '近期截止'), el('span', '', `共 ${active.length} 项待完成`));
-    active.slice(0, 5).forEach((r, idx) => {
-      const d = due(r), row = el('button', 'up-item ' + d.tone + (animHome ? ' enter' : '')), main = el('span', 'up-main'), side = el('span', 'up-side');
-      if (animHome) row.style.setProperty('--i', String(idx));
-      row.type = 'button';
-      main.append(el('strong', '', r.course || '未命名课程'), el('span', '', r.title || '未命名作业'));
-      const p = progressFor(r);
-      side.append(dueTag(r), el('span', 'flag' + (p.state === 'complete' ? ' ok' : ''), p.total ? `${p.answered}/${p.total} 题` : '题目待读取'));
-      row.append(dateBadge(r), main, side);
-      row.onclick = () => select(r.key);
-      list.append(row);
-    });
-    panel.append(ph, list);
-    if (active.length > 5) {
-      const more = btn(`查看全部 ${active.length} 项`, 'btn-ghost btn-sm', () => showWorkspaceList('active'), 'arrow');
-      more.style.marginTop = '6px';
-      panel.append(more);
+  // 时间轴：今天 / 本周 / 之后，再加上不限截止、尚未开放；已过期仍可补交的折叠在最后。
+  const upcoming = active.filter(r => !isPastDue(r)), passed = active.filter(isPastDue);
+  const buckets = [['today', '今天'], ['week', '本周'], ['later', '之后'], ['open', '不限截止时间'], ['soon', '尚未开放']];
+  const byBucket = Object.fromEntries(buckets.map(([k]) => [k, []]));
+  for (const r of upcoming) byBucket[timeBucket(r)].push(r);
+  const tl = el('div', 'tl');
+  tl.append(el('i', 'tl-rail'));
+  const tlItem = r => {
+    const d = due(r), p = progressFor(r), dl = parseDate(r.deadline), bucket = timeBucket(r);
+    const row = el('button', 'tl-item' + (bucket === 'today' || bucket === 'week' ? ' near' : ''));
+    row.type = 'button';
+    row.dataset.key = r.key;
+    const main = el('span', 'tl-main'), sub = el('span', 'tl-sub'), dot = el('i', 'course-dot');
+    dot.style.background = courseColor(r.course);
+    const when = !dl ? (bucket === 'soon' ? '尚未开放' : '不限截止') : bucket === 'later' ? `${dl.getMonth() + 1}月${dl.getDate()}日` : `${WEEKDAY[dl.getDay()]} ${hm(dl)}`;
+    sub.append(dot, el('span', '', r.course || '未命名课程'), el('span', 'tl-sep', '·'), el('span', '', when));
+    main.append(el('strong', '', r.title || '未命名作业'), sub);
+    const side = el('span', 'tl-side');
+    side.append(el('span', 'tl-left', d.left ? d.left.replace('还剩 ', '') : d.short), el('span', 'tl-count', p.total ? `${p.answered}/${p.total} 题` : '题目待读取'));
+    row.append(main, side, icon('chevron', 'tl-go'));
+    row.onclick = () => select(r.key);
+    return stg(row);
+  };
+  for (const [key, label] of buckets) {
+    const list = byBucket[key];
+    if (!list.length && key !== 'today') continue;
+    const group = el('section', 'tl-group tl-' + key), title = stg(el('div', 'tl-label'));
+    group.append(el('i', 'tl-node'));
+    title.append(el('span', '', label));
+    if (!list.length) title.append(el('span', 'tl-empty', '没有今天截止的作业'));
+    group.append(title);
+    const shown = key === 'later' ? list.slice(0, 4) : list;
+    shown.forEach(r => group.append(tlItem(r)));
+    if (shown.length < list.length) {
+      const more = stg(el('button', 'tl-more', `查看全部 ${active.length} 项`));
+      more.type = 'button';
+      more.onclick = () => showWorkspaceList('active');
+      group.append(more);
     }
-    w.append(panel);
+    tl.append(group);
   }
-  if (review) {
-    const rc = callout('warn stg', 'alert', `${review} 项作业信息待核实`, '截止时间或提交状态不确定，核实前不会计入待完成。', btn('去核实', '', () => showWorkspaceList('review')));
-    rc.style.setProperty('--i', '5');
-    w.append(rc);
+  if (passed.length) {
+    const group = el('section', 'tl-group tl-passed' + (S.homePassedOpen ? ' open' : ''));
+    group.append(el('i', 'tl-node'));
+    const toggle = stg(el('button', 'tl-label tl-toggle'));
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!!S.homePassedOpen));
+    const setLabel = () => toggle.replaceChildren(el('span', '', `已过期、仍可补交 ${passed.length} 项`), icon('chevron', S.homePassedOpen ? 'rotated' : ''));
+    setLabel();
+    const box = el('div', 'tl-passed-list');
+    passed.forEach(r => box.append(tlItem(r)));
+    box.hidden = !S.homePassedOpen;
+    toggle.onclick = () => {
+      S.homePassedOpen = !S.homePassedOpen;
+      toggle.setAttribute('aria-expanded', String(S.homePassedOpen));
+      box.hidden = !S.homePassedOpen;
+      group.classList.toggle('open', S.homePassedOpen);
+      setLabel();
+    };
+    group.append(toggle, box);
+    tl.append(group);
   }
-  const foot = el('div', 'home-foot stg');
-  foot.style.setProperty('--i', '5');
+  w.append(tl);
+  const foot = stg(el('div', 'home-foot'));
   foot.append(el('span', '', S.lastSuccess ? '更新于 ' + stamp(S.lastSuccess) : '尚未更新'));
   foot.append(Object.assign(btn('刷新', 'btn-ghost btn-sm', () => startAction('refresh'), 'refresh'), {disabled: S.job.busy || !S.online}));
   w.append(foot);
   mount();
+  art.play();
+}
+// 首页问候艺术字：楷体问候语略向右倾，「好」字收笔处甩出一条由粗到细的线，
+// 化作地平线、远山，按时段连到太阳（早上/中午/下午）或月亮（晚上/夜里）。
+function greetingArt(text, animate) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'greet-art');
+  svg.setAttribute('viewBox', '0 0 640 170');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', text);
+  const h = new Date().getHours(), night = h < 5 || h >= 18, dusk = h >= 15 && h < 18;
+  const chars = [...text];
+  const sizes = [66, 60, 66], xs = [18, 88, 150], ys = [118, 110, 120];
+  const g = document.createElementNS(NS, 'g');
+  g.setAttribute('class', 'greet-text');
+  g.setAttribute('transform', 'translate(6 0) skewX(-8)');
+  chars.forEach((ch, i) => {
+    const t = document.createElementNS(NS, 'text');
+    t.setAttribute('x', xs[i] ?? 150 + (i - 2) * 66);
+    t.setAttribute('y', ys[i] ?? 118);
+    t.style.fontSize = (sizes[i] ?? 64) + 'px';
+    t.textContent = ch;
+    g.append(t);
+  });
+  svg.append(g);
+  const far = document.createElementNS(NS, 'path');
+  far.setAttribute('class', 'greet-line far');
+  far.setAttribute('d', 'M330 108 C 356 98, 380 80, 408 82 S 452 98, 492 88');
+  svg.append(far);
+  const lineG = document.createElementNS(NS, 'g');
+  svg.append(lineG);
+  const deco = document.createElementNS(NS, 'g');
+  deco.setAttribute('class', 'greet-deco');
+  deco.innerHTML = night
+    ? '<path class="greet-line" d="M566 30 h8 M570 26 v8"/><path class="greet-line" d="M604 70 h6 M607 67 v6"/><path class="greet-line" d="M540 18 h5 M542.5 15.5 v5"/>'
+    : dusk ? '<path class="greet-line" d="M528 132 h64 M540 140 h40 M550 148 h20"/>'
+      : [1, 2, 3, 4, 5, 6, 7].map(i => { const a = Math.PI * i / 8, cx = 560, cy = 104; return `<path class="greet-line" d="M${(cx - Math.cos(a) * 34).toFixed(1)} ${(cy - Math.sin(a) * 34).toFixed(1)} L${(cx - Math.cos(a) * 44).toFixed(1)} ${(cy - Math.sin(a) * 44).toFixed(1)}"/>`; }).join('');
+  svg.append(deco);
+  // 收笔延伸出的线：分三段由粗到细；末端按时段画月亮、落日或朝阳。
+  const ending = night
+    ? 'M516 108 C 534 96, 546 76, 556 58 A24 24 0 1 0 584 94 A19 19 0 1 1 556 58'
+    : dusk ? 'M516 108 C 526 106, 531 114, 536 122 A24 24 0 0 1 584 122 L604 122'
+      : 'M516 108 C 522 106, 528 104, 534 104 A26 26 0 0 1 586 104 L604 104';
+  const build = () => {
+    lineG.replaceChildren();
+    const last = g.lastElementChild;
+    let hx = 214, hy = 133;
+    try {
+      const b = last.getBBox();
+      // 钩尖位置：最后一个字包围盒的左下方（考虑 -8° 斜切）
+      const ratio = chars[chars.length - 1] === '了' ? 0.5 : 0.66;
+      const px = b.x + b.width * ratio, py = b.y + b.height * 0.93;
+      hx = 6 + px - py * Math.tan(8 * Math.PI / 180); hy = py;
+    } catch {}
+    const segs = [[`M${hx.toFixed(1)} ${hy.toFixed(1)} C ${(hx + 12).toFixed(1)} ${(hy + 3).toFixed(1)}, 250 138, 286 137`, 2.4],
+      ['M286 137 C 330 136, 352 130, 380 118 C 410 104, 432 98, 456 108 C 478 118, 494 122, 516 108', 1.8], [ending, 1.25]];
+    for (const [d, w] of segs) {
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('class', 'greet-line');
+      p.setAttribute('d', d);
+      p.style.strokeWidth = w;
+      lineG.append(p);
+    }
+  };
+  const play = () => {
+    if (!svg.isConnected) return;
+    build();
+    if (!animate) return;
+    g.animate([{clipPath: 'inset(0 100% 0 0)'}, {clipPath: 'inset(0 0 0 0)'}], {duration: 900, easing: 'cubic-bezier(.4,0,.3,1)', fill: 'backwards'});
+    let t = 720;
+    for (const p of lineG.children) {
+      const L = p.getTotalLength(), dur = L * 2.4;
+      p.style.strokeDasharray = L;
+      p.animate([{strokeDashoffset: L}, {strokeDashoffset: 0}], {duration: dur, delay: t, easing: 'linear', fill: 'backwards'});
+      t += dur;
+    }
+    const fl = far.getTotalLength();
+    far.style.strokeDasharray = fl;
+    far.animate([{strokeDashoffset: fl}, {strokeDashoffset: 0}], {duration: 800, delay: 1050, easing: 'ease-out', fill: 'backwards'});
+    deco.animate([{opacity: 0}, {opacity: 1}], {duration: 500, delay: t, fill: 'backwards'});
+  };
+  return {node: svg, play: () => (document.fonts?.ready || Promise.resolve()).then(play)};
+}
+const WEEKDAY = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+// 首页时间轴与侧栏共用的分段：今天 / 本周（7 天内）/ 之后 / 不限截止 / 尚未开放。
+function timeBucket(r) {
+  if (r.lifecycle_status === 'not_started' || r.status === 'not_started') return 'soon';
+  const d = parseDate(r.deadline);
+  if (!d) return 'open';
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const day = new Date(d); day.setHours(0, 0, 0, 0);
+  if (day.getTime() === today.getTime()) return 'today';
+  return d - Date.now() < 7 * 864e5 ? 'week' : 'later';
+}
+// 每门课一个固定颜色（按课程名散列），首页、侧栏、详情页一致。
+const COURSE_COLORS = ['#c96442', '#4d7aa8', '#5f8a5a', '#8a6bb0', '#b07a2a', '#3f8f8a', '#b0567a', '#6b7f99'];
+function courseColor(name) {
+  let h = 0;
+  for (const ch of String(name || '')) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return COURSE_COLORS[h % COURSE_COLORS.length];
 }
 
 /* ---------- Detail ---------- */
@@ -2119,18 +2523,9 @@ function notice(tone, iconName, title, lines = [], actions = []) {
 function rereadButton(r) {
   return Object.assign(btn('重新读取题目', 'btn-sm', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online});
 }
-function renderContentWarning(r) {
-  const box = $('#content-warning');
-  if (!box) return;
-  box.replaceChildren();
-  if (!r.content_error || r.group === 'history') return;
-  const login = /需要重新登录|LOGIN_REQUIRED/.test(r.content_error);
-  if (login && r.auth_platform && S.auth?.sites?.[r.auth_platform]) return;
-  box.append(login
-    ? notice('danger', 'lock', '该课程的平台需要重新登录', ['登录后重新读取题目即可。'], [r.auth_platform === 'lab'
-      ? btn('打开作业网页', 'btn-sm btn-primary', () => startAction('open', r.key))
-      : btn('登录作业通', 'btn-sm btn-primary', openLogin)])
-    : notice('danger', 'alert', '题目读取失败', [explainText(r.content_error)], [rereadButton(r)]));
+// 当前作业的读取失败等提示已移到灵动岛：这里只负责让岛按最新的作业数据刷新。
+function renderContentWarning() {
+  renderBanners();
 }
 function renderSubWatchBar(r) {
   const watch = S.watchingSub.get(r.key);
@@ -2164,36 +2559,38 @@ function renderDetail(r, draft, keep = false) {
   const col = el('div', 'column' + animCls);
   const live = r.group !== 'history';
 
+  // 头部只留课程和作业标题；截止时间、作答进度在灵动岛里，「管理作业」在底部栏的「⋯」里。
   const hero = el('header', 'hero'), top = el('div', 'hero-top'), titles = el('div', 'hero-titles');
-  titles.append(el('div', 'hero-course', r.title || '未命名作业'), el('h1', '', r.course || '未命名课程'));
+  const course = el('div', 'hero-course'), dot = el('i', 'course-dot');
+  dot.style.background = courseColor(r.course);
+  course.append(dot, el('span', '', r.course || '未命名课程'));
+  titles.append(course, el('h1', '', r.title || '未命名作业'));
   const tools = el('div', 'hero-tools');
   if (live && r.source_kind === 'lab_report') {
     tools.append(Object.assign(btn('打开原网页', 'btn-quiet btn-sm', () => startAction('open', r.key), 'arrow'), {disabled: S.job.busy || !S.online}));
   }
-  tools.append(btn('管理作业', 'btn-quiet btn-sm', () => openAssignmentManager(r), 'settings'));
+  const dockHidden = !live || r.capabilities?.show_submission_bar === false;
+  if (dockHidden) tools.append(btn('管理作业', 'btn-quiet btn-sm', () => openAssignmentManager(r), 'settings'));
   top.append(titles, tools);
   hero.append(top);
   const facts = el('div', 'facts'), st = statusInfo(r), d = due(r);
   const fact = (text, tone = '', iconName) => { const f = el('span', 'fact ' + tone); if (iconName) f.append(icon(iconName)); f.append(el('span', '', text)); return f; };
-  // 未截止、未提交是待完成作业的默认状态，题目进度在题号导航里，这里只放当前作业独有的信息。
+  // 只放例外情况：提交状态异常、提交备注、题目待读取；历史作业仍显示截止时间。
   const reviewStatus = r.group === 'review' && reviewReasons(r).includes('status');
   const showStatus = r.group === 'active' ? !!r.local_settings?.completed : r.group === 'review' ? reviewStatus : true;
   if (showStatus) facts.append(fact(r.group === 'review' ? '提交状态待核实' : st.label, st.tone));
   if (r.submission_note) facts.append(fact(r.submission_note, 'warn'));
   const local = r.deadline_source === 'local' && !r.local_settings?.completed ? ' · 自设' : '';
-  const strip = r.group === 'active' && d.tone === 'urgent' && d.left;
-  if (!strip) facts.append(fact(live && d.left && d.tone !== 'urgent' ? `${d.text} · ${d.left}${local}` : d.text + local, !live ? 'muted' : d.tone === 'urgent' ? 'clay' : d.tone === 'unknown' ? 'warn' : '', 'clock'));
-  if (live) {
-    if (!r.questions?.length) facts.append(fact('题目待读取', 'warn'));
-    const meta = el('span', 'fact-meta');
-    const listAt = r.list_checked_at || r.status_checked_at;
-    const parts = [];
-    if (listAt) parts.push('状态核对于 ' + stamp(listAt));
-    if (r.content_last_read) parts.push('题目读取于 ' + stamp(r.content_last_read));
-    if (parts.length) meta.append(el('span', '', parts.join(' · ')));
-    facts.append(meta);
+  if (!live) facts.append(fact(d.text + local, 'muted', 'clock'));
+  if (live && !r.questions?.length) facts.append(fact('题目待读取', 'warn'));
+  // 基础信息：满分、能否补交、重交次数（来自平台的提交规格）
+  const cc = r.compliance_card && Object.keys(r.compliance_card).length ? r.compliance_card : null;
+  if (cc) {
+    if (cc.total_score != null) facts.append(fact(`满分 ${cc.total_score}`, 'plain'));
+    facts.append(fact(cc.allow_makeup ? '截止后可补交' : '不可逾期补交', 'plain'));
+    if (cc.resubmit_limit != null) facts.append(fact(`可重交 ${cc.resubmit_limit} 次`, 'plain'));
   }
-  hero.append(facts);
+  if (facts.childNodes.length) hero.append(facts);
   col.append(hero);
   const subWatch = renderSubWatchBar(r);
   if (subWatch) col.append(subWatch);
@@ -2209,64 +2606,29 @@ function renderDetail(r, draft, keep = false) {
     return;
   }
 
-  if (strip) {
-    const bar = el('div', 'deadline-strip'), text = el('div');
-    bar.append(icon('clock'));
-    text.append(el('strong', '', d.left), el('span', '', ` · ${stamp(r.deadline)} 截止${local}`));
-    bar.append(text);
-    col.append(bar);
-  }
-  if (r.group === 'review') {
-    const lines = r.review_prompt ? [r.review_prompt] : reviewReasons(r).map(x => x === 'deadline' ? '截止时间不确定，不会计入待完成。' : '无法确认是否已提交。');
-    const resolve = async (resolution, label) => {
-      try {
-        const keys = [r.key, ...(r.merged_review_keys || [])];
-        await api('/api/assignment-settings', {key: r.key, keys, completed: resolution === 'mark_completed', resolution});
-        await load();
-        toast(label, 'ok');
-      } catch (e) { toast(e.message, 'error'); }
-    };
-    const btns = [
-      btn('确认仍需完成', 'btn-sm', () => resolve('confirm_active', '已确认仍需完成，移入待完成'), 'check'),
-      btn('标为已完成', 'btn-sm btn-ghost', () => resolve('mark_completed', '已标为已完成，移入历史'), 'check'),
-      btn('忽略此通知', 'btn-sm btn-ghost', () => resolve('dismiss_notice', '已忽略此通知'), 'x'),
-    ];
-    if (!parseDate(r.deadline) && r.deadline_kind !== 'none') {
-      btns.unshift(btn('设置截止时间', 'btn-sm', () => openAssignmentSettings(r, 'deadline'), 'calendar'));
-    }
-    col.append(notice('warn', 'alert', '信息待核实', lines, btns));
-  }
-  const warning = el('div'); warning.id = 'content-warning'; col.append(warning);
-  const labInfoOnly = '已识别上传字段；具体实验要求和模板请在原网页核对';
-  const rawWarnings = r.source_kind === 'lab_report' && r.content_complete !== false && r.questions?.length
-    ? (r.content_warnings || []).filter(w => w !== labInfoOnly)
-    : (r.content_warnings || []);
-  const issues = [...new Set([...(r.content_complete === false && r.questions?.length ? [`只读取到 ${r.questions.length} 道题，缺失的题目请在学习通完成。`] : []), ...rawWarnings].filter(Boolean))];
-  if (issues.length) col.append(notice('warn', 'alert', '题目可能不完整', issues, [rereadButton(r)]));
-  else if (r.questions?.length && r.content_status && r.content_status !== 'ready') col.append(notice('info', 'info', '建议重新读取题目', [r.content_status], [rereadButton(r)]));
+  // 需要处理的提示（信息待核实、题目读取失败、题目可能不完整、建议重新读取）显示在灵动岛里，见 recordIssueItems。
   if (r.group_info?.status_label) {
     col.append(notice('soft', 'info', '小组报告状态', [r.group_info.status_label]));
   }
-  if (r.form_fields?.length) {
-    const fieldLines = r.form_fields.map((f, idx) => `${idx + 1}. ${f.label || f.alias}${f.required ? '（必填）' : ''}${f.has_value ? ' · 已有预填' : ''}`);
-    col.append(notice('soft', 'info', `在线表单字段（共 ${r.form_fields.length} 项）`, fieldLines));
-  }
+  // 表单字段是平台内部用的，不显示。提交规格里真正的要求按正文显示。
   if (r.compliance_card && Object.keys(r.compliance_card).length) {
-    const cc = r.compliance_card;
-    const specLines = [];
-    if (cc.total_score != null) specLines.push(`总分：${cc.total_score}`);
-    specLines.push(`补交策略：${cc.allow_makeup ? '支持补交' : '不支持逾期补交'}`);
-    if (cc.resubmit_limit != null) specLines.push(`重交次数限制：${cc.resubmit_limit}`);
-    if (cc.allowed_extensions) specLines.push(`允许格式：${Array.isArray(cc.allowed_extensions) ? cc.allowed_extensions.join(', ') : cc.allowed_extensions}`);
-    if (cc.max_files != null) specLines.push(`最多文件数：${cc.max_files}`);
-    if (cc.max_size != null) specLines.push(`单文件上限：${cc.max_size}`);
-    if (cc.namingRule || cc.renameName) specLines.push(`命名要求：${cc.namingRule || cc.renameName}`);
-    if (cc.requiredKeyword) specLines.push(`文件名关键词：${cc.requiredKeyword}`);
-    if (cc.remark) specLines.push(`备注：${cc.remark}`);
-    if (specLines.length) col.append(notice('soft', 'info', '提交规格与计分要求', specLines));
+    const cc = r.compliance_card, req = [];
+    if (cc.allowed_extensions) req.push(`允许格式：${Array.isArray(cc.allowed_extensions) ? cc.allowed_extensions.join('、') : cc.allowed_extensions}`);
+    if (cc.max_files != null) req.push(`最多上传 ${cc.max_files} 个文件`);
+    if (cc.max_size != null) req.push(`单个文件不超过 ${cc.max_size}`);
+    if (cc.namingRule || cc.renameName) req.push(`命名要求：${cc.namingRule || cc.renameName}`);
+    if (cc.requiredKeyword) req.push(`文件名需包含：${cc.requiredKeyword}`);
+    if (cc.remark) req.push(cc.remark);
+    if (req.length) {
+      const sec = el('section', 'req-section');
+      sec.append(el('h3', '', '提交要求'));
+      for (const line of req) sec.append(el('p', '', line));
+      col.append(sec);
+    }
   }
-  if (r.primary_material || r.course_materials?.length || r.checked_paths?.length) {
-    const matNotice = notice('soft', 'clip', r.primary_material ? '关联课程讲义' : '课程资料核查');
+  // 只在真的找到讲义或资料时显示；「未返回」和核查路径属于诊断信息，不显示。
+  if (r.primary_material || r.course_materials?.length) {
+    const matNotice = notice('soft', 'clip', r.primary_material ? '关联课程讲义' : '课程资料');
     const matBody = matNotice.querySelector('.notice-body');
     if (r.primary_material) {
       const pm = r.primary_material;
@@ -2276,11 +2638,6 @@ function renderDetail(r, draft, keep = false) {
       if (pm.cached_doc?.api_url) matLinks.append(externalLink(pm.cached_doc.api_url, '直开本地讲义'));
       else if (pm.url && /^https?:\/\//i.test(pm.url)) matLinks.append(externalLink(pm.url, '打开讲义链接'));
       if (matLinks.children.length) matBody.append(matLinks);
-    } else {
-      matBody.append(el('p', '', '平台未返回匹配的电子指导书或讲义。'));
-    }
-    if (r.checked_paths?.length) {
-      matBody.append(el('p', 'muted', '已核查路径：' + r.checked_paths.join(' → ')));
     }
     if (r.course_materials?.length) {
       const fold = el('details', 'legacy');
@@ -2351,28 +2708,7 @@ function renderDetail(r, draft, keep = false) {
   }
 
   if (!r.questions?.length) {
-    if (r.degradation_card) {
-      const dc = r.degradation_card;
-      const deg = notice('warn', 'alert', '题目未能自动提取（降级信息）');
-      const degBody = deg.querySelector('.notice-body');
-      if (dc.missing_fields?.length) degBody.append(el('p', '', '缺少字段：' + dc.missing_fields.join('、')));
-      if (dc.tried_paths?.length) {
-        const pathText = dc.tried_paths.map(p => `${p.level} ${p.name}（${p.reason || '已尝试'}）`).join(' → ');
-        degBody.append(el('p', 'muted', '已尝试路径：' + pathText));
-      }
-      if (dc.screenshot_url && /^\/assets\/snap_/.test(dc.screenshot_url)) {
-        const img = el('img', 'snap-preview');
-        img.src = dc.screenshot_url;
-        img.alt = '核心区域截图兜底';
-        img.loading = 'lazy';
-        degBody.append(img);
-      }
-      const actions = el('div', 'notice-actions');
-      actions.append(Object.assign(btn('重新读取题目', 'btn-primary', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online}));
-      actions.append(Object.assign(btn('打开学习通页面', '', () => startAction('open', r.key), 'arrow'), {disabled: S.job.busy || !S.online}));
-      degBody.append(actions);
-      col.append(deg);
-    } else {
+    {
       const empty = el('div', 'empty'), ic = el('div', 'empty-icon');
       ic.append(icon('inbox'));
       const isLab = r.source_kind === 'lab_report';
@@ -2428,28 +2764,63 @@ function renderDetail(r, draft, keep = false) {
   watchQuestions();
   window.HomeworkAI?.lockInputs(r);
   detail.scrollTop = scroll;
+  // A re-render may keep the same scroll position and fire no scroll event.
+  updateQuestionSpy();
 }
-let questionObserver = null;
+let questionSpyFrame = 0;
+// Highlights the question the reader is on: the last one whose top has passed
+// a line 30% down the detail pane, or the first one before any has.
+function updateQuestionSpy() {
+  questionSpyFrame = 0;
+  const detail = $('#detail'), cards = [...document.querySelectorAll('#detail .question')];
+  if (!detail || !cards.length) return;
+  const line = detail.getBoundingClientRect().top + detail.clientHeight * 0.3;
+  let current = cards[0];
+  for (const card of cards) {
+    if (card.getBoundingClientRect().top <= line) current = card;
+    else break;
+  }
+  if (detail.scrollTop + detail.clientHeight >= detail.scrollHeight - 4) {
+    // At the very bottom the last short questions can never reach the line.
+    const lastVisible = cards.filter(c => c.getBoundingClientRect().top < detail.getBoundingClientRect().bottom).pop();
+    if (lastVisible) current = lastVisible;
+  }
+  const dot = document.getElementById('qd-' + current.id.slice(2));
+  if (!dot || dot.classList.contains('here')) return;
+  document.querySelectorAll('.qdot.here').forEach(d => d.classList.remove('here'));
+  dot.classList.add('here');
+  // Keep the active number visible without scrolling the detail itself.
+  const dots = dot.parentElement, bounds = dots.getBoundingClientRect(), target = dot.getBoundingClientRect();
+  if (target.left < bounds.left) dots.scrollLeft += target.left - bounds.left - 24;
+  else if (target.right > bounds.right) dots.scrollLeft += target.right - bounds.right + 24;
+  updateQnavEdges(dots);
+}
+// Fades the edge of the number strip that has more numbers hidden behind it.
+function updateQnavEdges(dots) {
+  if (!dots) return;
+  const more = dots.scrollWidth - dots.clientWidth > 2;
+  dots.classList.toggle('more-left', more && dots.scrollLeft > 2);
+  dots.classList.toggle('more-right', more && dots.scrollLeft + dots.clientWidth < dots.scrollWidth - 2);
+}
 function watchQuestions() {
-  questionObserver?.disconnect();
-  if (!('IntersectionObserver' in window)) return;
-  questionObserver = new IntersectionObserver(entries => {
-    for (const e of entries) {
-      if (!e.isIntersecting) continue;
-      document.querySelectorAll('.qdot.here').forEach(d => d.classList.remove('here'));
-      const dot = document.getElementById('qd-' + e.target.id.slice(2));
-      if (dot) {
-        dot.classList.add('here');
-        // Keep the active number visible without interrupting the detail's
-        // smooth scroll by scrolling any of its vertical ancestors.
-        const dots = dot.parentElement, bounds = dots.getBoundingClientRect(), target = dot.getBoundingClientRect();
-        if (target.left < bounds.left) dots.scrollLeft += target.left - bounds.left - 2;
-        else if (target.right > bounds.right) dots.scrollLeft += target.right - bounds.right + 2;
-      }
-    }
-  }, {root: $('#detail'), rootMargin: '-20% 0px -70% 0px'});
-  document.querySelectorAll('#detail .question').forEach(q => questionObserver.observe(q));
+  updateQuestionSpy();
+  const dots = document.querySelector('#detail .qnav-dots');
+  if (dots && !dots.dataset.edges) {
+    dots.dataset.edges = '1';
+    dots.addEventListener('scroll', () => updateQnavEdges(dots), {passive: true});
+    // Mouse wheel scrolls the strip sideways instead of doing nothing.
+    dots.addEventListener('wheel', e => {
+      if (dots.scrollWidth <= dots.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      dots.scrollLeft += e.deltaY;
+    }, {passive: false});
+  }
+  updateQnavEdges(dots);
 }
+window.addEventListener('resize', () => updateQnavEdges(document.querySelector('#detail .qnav-dots')), {passive: true});
+$('#detail').addEventListener('scroll', () => {
+  if (!questionSpyFrame) questionSpyFrame = requestAnimationFrame(updateQuestionSpy);
+}, {passive: true});
 function renderReading(r) {
   const main = $('.main');
   const reading = S.job.busy && S.job.action === 'refresh' && S.jobKey === r.key && !(r.questions && r.questions.length) && !S.watchingSub.has(r.key);
@@ -2496,6 +2867,8 @@ function updateProgress() {
   }
   const count = $('#dock-count');
   if (count) count.textContent = done === total ? `全部 ${total} 题已作答` : `已作答 ${done} / ${total}`;
+  const line = document.querySelector('.dock .dock-line i');
+  if (line) line.style.width = percent + '%';
 }
 
 /* ---------- Questions ---------- */
@@ -2831,24 +3204,10 @@ function saveText(key) {
   const at = s.at || drafts.get(key)?.updated_at;
   return ['ok', 'check', at ? '已保存 · ' + hm(parseDate(at) || new Date()) : '自动保存'];
 }
-let lastSaveTone = '';
+// 作答进度和保存状态显示在灵动岛的空闲轮播里；保存失败时岛会显示「答案未能保存」和重试按钮。
 function renderSave() {
-  if (record()?.group === 'history') { $('#top-save').hidden = true; return; }
-  if (!S.key) return;
-  const [tone, iconName, text] = saveText(S.key);
-  const pill = $('#top-save');
-  const wasHidden = pill.hidden;
-  pill.hidden = false;
-  pill.className = 'save-pill ' + tone + (wasHidden ? ' entering' : '');
-  pill.replaceChildren(tone === 'saving' ? el('span', 'save-dot') : icon(iconName), el('span', '', text));
-  if (tone === 'failed') {
-    const retry = el('button', 'link', '重试');
-    retry.type = 'button';
-    retry.onclick = () => flush(S.key).then(() => toast('已保存', 'ok')).catch(e => toast('仍未保存：' + e.message + '。请检查助手是否仍在运行。', 'error'));
-    pill.append(retry);
-    if (lastSaveTone !== 'failed') toast('答案未能保存到本机，会自动重试。关闭窗口前请确认已保存。', 'error');
-  }
-  lastSaveTone = tone;
+  renderIdle();
+  renderBanners();
 }
 function fillBlocker(r) {
   if (r.group === 'history') return '这份作业已截止或已提交';
@@ -2885,16 +3244,26 @@ function renderDock(r) {
       ? (r.online_attachments?.length ? '网页已有上传文件，如需替换请打开原网页操作' : '点击“前往交作业”自动上传到网页，随后在网页提交')
       : '填入后需在学习通提交');
   const sub = el('span', blocker && !busy ? 'warn' : '', blocker && !busy ? '暂不能填入：' + blocker : readySub);
-  text.append(count, sub);
+  // 文字下方一条细进度条，和题号导航、灵动岛的进度环同步。
+  const line = el('span', 'dock-line'), lineFill = el('i');
+  lineFill.style.width = (r.questions?.length ? progressFor(r).percentage : 0) + '%';
+  line.append(lineFill);
+  text.append(count, line, sub);
   progress.append(ring, text);
+  progress.title = readySub;
   const rereading = busy && act === 'refresh' && mine;
-  const reread = btn(rereading ? '读取中…' : '刷新本作业', '', () => startAction('refresh', r.key), rereading ? 'loader' : 'refresh');
-  reread.title = '只重新读取这份作业的题目，不影响其他作业';
+  const reread = btn('', 'icon-only', () => startAction('refresh', r.key), rereading ? 'loader' : 'refresh');
+  reread.setAttribute('aria-label', rereading ? '正在读取本作业' : '刷新本作业');
+  reread.title = '刷新本作业：只重新读取这份作业的题目，不影响其他作业';
   reread.disabled = busy || !S.online;
   const going = busy && mine && ['open', 'fill'].includes(act);
   const open = btn(going ? (act === 'fill' ? '正在填入…' : '正在打开…') : (labNoQuestions ? '打开原网页' : '前往交作业'), 'btn-primary', () => goToAssignment(r), going ? 'loader' : 'arrow');
   open.disabled = busy || !S.online;
-  actions.append(reread, open);
+  // 「管理作业」收进最右侧的「⋯」按钮（详情页头部不再放）。
+  const more = btn('', 'icon-only dock-more', () => openAssignmentManager(r), 'more');
+  more.setAttribute('aria-label', '管理作业');
+  more.title = '管理作业';
+  actions.append(reread, open, more);
   const aiButton = window.HomeworkAI?.taskButton(r);
   if (aiButton) actions.insertBefore(aiButton, open);
   row.append(progress, actions);
@@ -2933,7 +3302,7 @@ function openAssignmentManager(r) {
   const list = el('div', 'manage-list');
   const settings = intent => { dialog.close(); openAssignmentSettings(r, intent); };
   const run = async action => { if (await startAction(action, r.key)) closeSheet(dialog); };
-  const openItem = manageItem('查看原作业', '在学习通打开这份作业', 'external', () => run('open'));
+  const openItem = manageItem('只打开原网页', '在学习通打开这份作业，不填入已写的答案', 'external', () => run('open'));
   openItem.disabled = S.job.busy || !S.online || r.capabilities?.can_open === false;
   list.append(openItem);
   body.append(list, el('div', 'manage-group', '本机设置'));
@@ -3023,8 +3392,6 @@ async function startAction(name, key = null, extra = {}) {
     if (name === 'refresh' && !key) {
       clearTimeout(S.refreshUi.finTimer);
       S.refreshUi = {pct: 0.12, course: '', countText: '', phase: 'busy', finTimer: null, finLabel: '', finTone: ''};
-      S.diffRibbon = null;
-      renderDiffRibbon();
     }
     const job = await api('/api/action', {action: name, key, ...extra});
     S.jobKey = key;
@@ -3176,8 +3543,7 @@ function onJobDone(job, key) {
     const partial = /部分/.test(job.message || '');
     const totalDiff = (d.added || 0) + (d.archived || 0) + (d.deadlineChanged || 0) + (d.otherChanged || 0);
     if (partial) {
-      S.diffRibbon = {...d, partial: true};
-      renderDiffRibbon();
+      refreshNotice(d, true);
       finishRefreshButton('部分未更新', 'warn', 2200);
       return;
     }
@@ -3188,8 +3554,7 @@ function onJobDone(job, key) {
       finishRefreshButton('已是最新', 'ok', 1600);
       return;
     }
-    S.diffRibbon = {...d, partial: false};
-    renderDiffRibbon();
+    refreshNotice(d, false);
     finishRefreshButton(`已更新 ${totalDiff} 处`, 'ok', 2000);
     return;
   }
@@ -3325,10 +3690,11 @@ function renderM3ListPane(pane) {
   if (!pane) return;
   const a = S.auth || {};
   const accounts = savedAccountsList();
-  const sig = JSON.stringify([accounts, a.state, S.job.busy, S.accountRemoveConfirmId, S.accountRenameId, S.accountRenameBusy, loginView]);
+  const sig = JSON.stringify([accounts, a.state, S.job.busy, S.accountRemoveConfirmId, S.accountRenameId, S.accountRenameBusy, loginView, !!S.accountSwitching]);
   if (sig === S.loginListSig) return;
   S.loginListSig = sig;
   pane.replaceChildren();
+  pane.append(lineArt('key', 'm3-art'));
   pane.append(el('div', 'sheet-eyebrow', '账号管理'));
   pane.append(titled(loginView === 'list' ? 'login-title' : 'm3-list-title', '学习通账号'));
   pane.append(el('p', 'm3-sub', '每个账号的作业、草稿与提醒独立隔离，互不干扰。'));
@@ -3341,7 +3707,7 @@ function renderM3ListPane(pane) {
       const row = el('div', 'm3-row' + (isAct ? ' is-active' : ''));
       const top = el('div', 'm3-row-top');
       const displayName = (acct.alias || acct.label || acct.username || '已保存账号').trim();
-      const ava = el('div', 'm3-ava', userInitial(displayName));
+      const ava = inkHost(el('div', 'm3-ava', userInitial(displayName)));
       const main = el('div', 'm3-row-main');
       const nameLine = el('div', 'm3-name-line');
       nameLine.append(el('strong', '', displayName));
@@ -3390,7 +3756,7 @@ function renderM3ListPane(pane) {
       } else {
         const actions = el('div', 'm3-row-actions');
         if (!isAct) {
-          const sw = btn('切换', 'btn-primary btn-xs', () => switchAccount(acct.id));
+          const sw = btn('切换', 'btn-xs m3-switch', () => inkSwitch(pane, row).then(go => { if (go) switchAccount(acct.id); }));
           sw.disabled = S.job.busy;
           actions.append(sw);
         }
@@ -3433,6 +3799,25 @@ function renderM3ListPane(pane) {
   addBtn.append(icon('plus'), el('span', '', '添加其他学习通账号'));
   addBtn.onclick = () => slideM3View('form', {addMode: true, target: null});
   pane.append(addBtn);
+  // 手绘圈画完之前，整页按钮都不能点，避免重复切换或中途跳去别处
+  if (S.accountSwitching) for (const b of pane.querySelectorAll('button')) b.disabled = true;
+}
+// 先把手绘圈画到新账号上，再关闭弹窗切换
+// 结果为 false 时表示中途关掉了弹窗或离开了列表，不再切换
+function inkSwitch(pane, row) {
+  if (S.accountSwitching || S.job.busy) return Promise.resolve(false);
+  if (REDUCED_MOTION()) return Promise.resolve(true);
+  S.accountSwitching = true;
+  for (const b of pane.querySelectorAll('button')) b.disabled = true;
+  pane.querySelector('.m3-row.is-active')?.classList.add('ring-out');
+  row.classList.add('ring-in');
+  drawInkRing(row);
+  return new Promise(resolve => setTimeout(() => {
+    S.accountSwitching = false;
+    const stay = $('#login-dialog').open && loginView === 'list' && loginPhase === 'form';
+    if (!stay) { S.loginListSig = ''; if (pane.isConnected) renderM3ListPane(pane); }
+    resolve(stay);
+  }, 640));
 }
 function renderM3FormPane(pane, opts = {}) {
   if (!pane) return;
@@ -3881,9 +4266,15 @@ function renderFill() {
   if (fillPhase === 'check') {
     const {ready, skipped} = analyze(r, draft);
     stage.append(titled('fill-title', '填入前检查'));
-    const stats = el('div', 'stats');
-    const c1 = statCard(ready.length, '将填入', 'ok'), c2 = statCard(skipped.length, '将跳过', skipped.length ? 'warn' : ''), c3 = statCard(r.questions.length, '共计题目');
-    stats.append(c1, c2, c3);
+    // 竖排清单：每行一个数字，图标 + 名称 + 数目。
+    const stats = el('div', 'fill-list');
+    const row = (value, label, tone, iconName) => {
+      const item = el('div', 'fill-row ' + tone);
+      item.append(icon(iconName), el('span', 'fill-row-label', label), el('b', '', String(value)));
+      stats.append(item);
+      return item;
+    };
+    const c1 = row(ready.length, '将填入', 'ok', 'pen'), c2 = row(skipped.length, '将跳过', skipped.length ? 'warn' : '', 'skip'), c3 = row(r.questions.length, '共计题目', '', 'list');
     stage.append(stats);
     if (phaseChanged) {
       if (ready.length) animateNumber(c1.querySelector('b'), ready.length, '', true);
@@ -3913,20 +4304,27 @@ function renderFill() {
     stage.append(el('p', 'sheet-text', '填入期间请勿操作学习通窗口。'));
     const msg = S.job.message || '正在处理…';
     const stepIdx = /核|完|存|校验/.test(msg) ? 2 : /写|填|传|第/.test(msg) ? 1 : 0;
-    const steps = el('div', 'steps');
+    // 竖排步骤清单：完成的打勾，进行中的脉动并在下面显示实时消息，未开始的灰色。
+    const steps = el('ol', 'fill-steps');
+    steps.setAttribute('aria-label', '填入进度');
     ['检查题目结构', '写入答案内容', '校对保存状态'].forEach((label, idx) => {
-      const s = el('div', 'step' + (idx < stepIdx ? ' done' : idx === stepIdx ? ' active' : ''));
-      const dot = el('span', 'step-dot');
-      if (idx < stepIdx) dot.append(icon('check')); else dot.textContent = String(idx + 1);
-      s.append(dot, el('span', '', label));
+      const state = idx < stepIdx ? 'done' : idx === stepIdx ? 'now' : 'todo';
+      const s = el('li', 'fill-step ' + state);
+      if (state === 'now') s.setAttribute('aria-current', 'step');
+      const mark = el('span', 'fill-step-mark');
+      if (state === 'done') mark.append(icon('check')); else mark.textContent = String(idx + 1);
+      const text = el('div', 'fill-step-text');
+      text.append(el('span', 'fill-step-label', label));
+      if (state === 'now') {
+        const live = el('span', 'fill-step-live');
+        live.setAttribute('aria-live', 'polite');
+        live.append(icon('loader'), el('span', '', msg));
+        text.append(live);
+      } else if (state === 'done') text.append(el('span', 'fill-step-sub', '已完成'));
+      s.append(mark, text);
       steps.append(s);
     });
-    const prog = el('div', 'fill-prog'), bar = el('div', 'fill-prog-bar');
-    bar.style.width = stepIdx === 0 ? '28%' : stepIdx === 1 ? '66%' : '90%';
-    prog.append(bar);
-    const live = el('div', 'live');
-    live.append(icon('loader'), document.createTextNode(' ' + msg));
-    stage.append(steps, prog, live, noSubmitNote());
+    stage.append(steps, noSubmitNote());
     const actions = el('div', 'sheet-actions');
     actions.append(btn('在后台等待', '', () => closeSheet(dialog)));
     stage.append(actions);
@@ -4149,24 +4547,32 @@ async function commitReminderWizard(draft) {
   }
 }
 
+// 手绘钟面：一笔略不规整、首尾稍稍交叠的圆，刻度是长短深浅不一的小笔触
+function handDrawnCircle(cx, cy, r, seed, amp, turn) {
+  const n = 120;
+  let d = '';
+  for (let i = 0; i <= n + 5; i++) {
+    const t = i / n * Math.PI * 2 * turn - Math.PI / 2 + 0.3;
+    const rr = r + Math.sin(i * 0.42 + seed) * amp + Math.sin(i * 0.11 + seed * 2) * amp * 1.3 + (i > n ? 1.1 : 0);
+    d += (i ? 'L' : 'M') + (cx + Math.cos(t) * rr).toFixed(1) + ' ' + (cy + Math.sin(t) * rr).toFixed(1);
+  }
+  return d;
+}
 function buildDialTicksSvg() {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('viewBox', '0 0 268 268');
   svg.setAttribute('class', 'gc-ticks');
   svg.setAttribute('aria-hidden', 'true');
+  const path = (d, cls) => { const p = document.createElementNS(ns, 'path'); p.setAttribute('d', d); p.setAttribute('class', cls); svg.append(p); };
+  path(handDrawnCircle(134, 134, 129, 1.3, 0.45, 1.012), 'face');
+  path(handDrawnCircle(134, 134, 82, 4.1, 0.3, 1.0), 'inner');
   for (let i = 0; i < 60; i++) {
-    const major = i % 5 === 0, quarter = i % 15 === 0;
+    const major = i % 5 === 0;
     const ang = (i * 6 - 90) * Math.PI / 180;
-    const r1 = quarter ? 120.5 : major ? 122 : 124.5;
-    const r2 = 128;
-    const line = document.createElementNS(ns, 'line');
-    line.setAttribute('x1', (134 + r1 * Math.cos(ang)).toFixed(2));
-    line.setAttribute('y1', (134 + r1 * Math.sin(ang)).toFixed(2));
-    line.setAttribute('x2', (134 + r2 * Math.cos(ang)).toFixed(2));
-    line.setAttribute('y2', (134 + r2 * Math.sin(ang)).toFixed(2));
-    line.setAttribute('class', quarter ? 't-q' : major ? 't-m' : 't-s');
-    svg.append(line);
+    const jitter = Math.sin(i * 1.7 + 0.6) * 1.1;
+    const r1 = 124, r2 = (major ? 118 : 121) + jitter * 0.7;
+    path(`M${(134 + r1 * Math.cos(ang)).toFixed(1)} ${(134 + r1 * Math.sin(ang)).toFixed(1)}L${(134 + r2 * Math.cos(ang)).toFixed(1)} ${(134 + r2 * Math.sin(ang)).toFixed(1)}`, major ? 't-m' : 't-s');
   }
   return svg;
 }
@@ -4181,16 +4587,15 @@ function renderReminderWizard(draft) {
 
   const stepper = el('div', 'wiz-steps');
   stepper.setAttribute('role', 'tablist');
-  for (const [n, label] of [[1, '选择时间'], [2, '周期与免打扰'], [3, '加急与通知']]) {
+  if (draft.step > 2) draft.step = 2;
+  for (const [n, label] of [[1, '时间'], [2, '提醒规则']]) {
     const active = draft.step === n, done = draft.step > n;
     const b = el('button', 'wiz-step' + (active ? ' on' : '') + (done ? ' done' : ''));
     b.type = 'button';
     b.setAttribute('role', 'tab');
     b.setAttribute('aria-selected', String(active));
     b.disabled = !!S.reminderSaving;
-    const num = el('i', '', done ? '' : String(n));
-    if (done) num.append(icon('check'));
-    b.append(num, el('span', '', label));
+    b.append(el('i', '', String(n)), el('span', '', label));
     b.onclick = () => { draft.step = n; S.reminderError = ''; renderReminder(); };
     stepper.append(b);
   }
@@ -4219,7 +4624,7 @@ function renderReminderWizard(draft) {
 
     const meta = el('div', 'clk-meta');
     const periodBadge = el('span', 'clk-period', reminderPeriod(reminderDraftTime(draft)));
-    const modeHint = el('span', 'clk-mode-hint', draft.dialMode === 'hour' ? '外圈 1–12 · 内圈 13–00' : '外圈 00–55 · 支持拖拽微调');
+    const modeHint = el('span', 'clk-mode-hint', draft.dialMode === 'hour' ? '点选小时，内圈是下午和晚上' : '点选或拖动指针选择分钟');
     meta.append(periodBadge, modeHint);
 
     const nums = el('div', 'clk-nums');
@@ -4307,6 +4712,16 @@ function renderReminderWizard(draft) {
     }
 
     let autoMinTimer = null;
+    // 选中的数字被一笔圈住：点选或按键时现场画一笔；拖着指针扫过时圈只跟着走，不反复重画
+    let inkKey = null;
+    const paintInk = (mode, h, m) => {
+      const selBtn = mode === 'hour' ? hourButtons.get(h) : minButtons.get(m);
+      for (const b of [...hourButtons.values(), ...minButtons.values()]) if (b !== selBtn) b.querySelector('.ink-ring')?.remove();
+      if (selBtn && !selBtn.querySelector('.ink-ring')) selBtn.append(inkRing());
+      const key = mode + ':' + (mode === 'hour' ? h : m);
+      if (selBtn && inkKey && key !== inkKey && inkKey.split(':')[0] === mode && !dial.classList.contains('moved')) drawInkRing(selBtn);
+      inkKey = key;
+    };
     const paintDial = (animateSwitch = false) => {
       const h = draft.hour, m = draft.minute, mode = draft.dialMode;
       hBtn.textContent = pad(h);
@@ -4316,7 +4731,7 @@ function renderReminderWizard(draft) {
       mBtn.setAttribute('aria-valuenow', String(m));
       mBtn.classList.toggle('on', mode === 'minute');
       periodBadge.textContent = `${reminderPeriod(reminderDraftTime(draft))} · ${reminderDraftTime(draft)}`;
-      modeHint.textContent = mode === 'hour' ? '外圈 1–12 · 内圈 13–00' : '外圈 00–55 · 支持拖拽微调';
+      modeHint.textContent = mode === 'hour' ? '点选小时，内圈是下午和晚上' : '点选或拖动指针选择分钟';
       hourLayer.classList.toggle('on', mode === 'hour');
       minLayer.classList.toggle('on', mode === 'minute');
       if (mode === 'hour') {
@@ -4342,6 +4757,7 @@ function renderReminderWizard(draft) {
       }
       hourButtons.forEach((b, val) => b.classList.toggle('sel', mode === 'hour' && val === h));
       minButtons.forEach((b, val) => b.classList.toggle('sel', mode === 'minute' && val === m));
+      paintInk(mode, h, m);
       const fullVal = reminderDraftTime(draft);
       presets.querySelectorAll('button').forEach(chip => chip.setAttribute('aria-pressed', String(chip.dataset.time === fullVal)));
       if (animateSwitch) {
@@ -4351,7 +4767,7 @@ function renderReminderWizard(draft) {
             draft.dialMode = 'minute';
             paintDial(false);
           }
-        }, 240);
+        }, REDUCED_MOTION() ? 240 : 620);  // 等小时上那一圈画完再切到分钟
       }
     };
 
@@ -4405,14 +4821,14 @@ function renderReminderWizard(draft) {
     });
     dial.addEventListener('pointermove', e => {
       if (!dragging || e.pointerId !== activePointer) return;
-      if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) >= 5) moved = true;
+      if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) >= 5) { moved = true; dial.classList.add('moved'); }
       if (moved || !hitNum) pickByPointer(e, false);
     });
     const endDialDrag = e => {
       if (!dragging || (e.pointerId !== undefined && e.pointerId !== activePointer)) return;
       dragging = false;
       activePointer = null;
-      dial.classList.remove('dragging');
+      dial.classList.remove('dragging', 'moved');
       if (e.type === 'pointerup') {
         if (!moved && hitNum) {
           if (hitNum.mode === 'hour') { draft.hour = hitNum.val; paintDial(true); }
@@ -4450,24 +4866,49 @@ function renderReminderWizard(draft) {
     const foot = el('div', 'wiz-foot');
     const cancelBtn = btn('取消', 'btn-quiet', cancelReminderEditor);
     const quickSave = btn('直接保存', 'btn', () => commitReminderWizard(draft));
-    const nextBtn = btn('下一步 · 周期设置', 'btn-primary', () => { draft.step = 2; S.reminderError = ''; renderReminder(); }, 'arrow');
+    const nextBtn = btn('下一步 · 提醒规则', 'btn-primary', () => { draft.step = 2; S.reminderError = ''; renderReminder(); }, 'arrow');
     quickSave.id = 'rem-quick-save';
     nextBtn.id = 'rem-next-btn';
     cancelBtn.disabled = quickSave.disabled = nextBtn.disabled = !!S.reminderSaving;
     foot.append(cancelBtn, quickSave, nextBtn);
     stage.append(sec, foot);
-  } else if (draft.step === 2) {
-    const sec = el('div', 'wiz-pane s2');
-    const g1 = el('div', 'wiz-card');
-    g1.append(el('div', 'wiz-lbl', '重复周期'));
-    const presetRow = el('div', 'wiz-chips');
-    const curDays = [...draft.days].sort((a, b) => a - b).join(',');
-    for (const [lbl, arr] of [['每天', [1,2,3,4,5,6,7]], ['工作日', [1,2,3,4,5]], ['周末', [6,7]]]) {
-      const c = btn(lbl, 'chip', () => { draft.days = [...arr]; renderReminder(); });
-      c.type = 'button';
-      c.setAttribute('aria-pressed', String(curDays === arr.join(',')));
-      presetRow.append(c);
-    }
+  } else {
+    // 第 2 步：原来的「周期与免打扰」和「加急与通知」合成一页，每项一段；选中项用手绘圈 / 勾标出
+    const sec = el('div', 'wiz-pane s2 rem-rules');
+    const prev = RULE_INK.get(draft);
+    const motion = prev !== undefined && !REDUCED_MOTION();
+    const ruleSec = (title, note) => {
+      const box = el('section', 'rule-sec');
+      const head = el('div', 'rule-head');
+      head.append(el('strong', '', title));
+      if (note) head.append(el('small', '', note));
+      box.append(head);
+      return box;
+    };
+    const checkRow = (key, title, note) => {
+      const on = !!draft[key];
+      const b = el('button', 'ink-check-row');
+      b.type = 'button'; b.setAttribute('role', 'switch');
+      b.dataset.rule = key;
+      b.setAttribute('aria-checked', String(on));
+      b.setAttribute('aria-label', title);
+      const boxEl = el('span', 'ink-box');
+      if (on) { const ck = inkCheck(); boxEl.append(ck); if (motion && !prev[key]) ck.classList.add('draw'); }
+      const txt = el('span', 'ink-check-text');
+      txt.append(el('strong', '', title), el('small', '', note));
+      b.append(boxEl, txt);
+      b.onclick = () => { draft[key] = !draft[key]; renderReminder(); };
+      const box = el('section', 'rule-sec');
+      box.append(b);
+      return box;
+    };
+    const markChip = (c, drawIt) => { const o = inkOval(); c.append(o); if (drawIt) o.classList.add('draw'); };
+
+    const sortedDays = [...draft.days].sort((a, b) => a - b);
+    const curDays = sortedDays.join(',');
+    const presetsDef = [['每天', [1,2,3,4,5,6,7]], ['工作日', [1,2,3,4,5]], ['周末', [6,7]]];
+    const named = presetsDef.find(([, arr]) => arr.join(',') === curDays);
+    const g1 = ruleSec('重复', named ? '' : '每周' + sortedDays.map(d => WEEK_NAMES[d - 1]).join('、'));
     const dayRow = el('div', 'day-pills');
     for (let d = 1; d <= 7; d++) {
       const on = draft.days.includes(d);
@@ -4477,97 +4918,87 @@ function renderReminderWizard(draft) {
         renderReminder();
       });
       b.type = 'button'; b.setAttribute('aria-pressed', String(on));
+      b.dataset.rule = 'day:' + d;
       b.setAttribute('aria-label', `周${WEEK_NAMES[d - 1]}`);
+      if (on) { const ring = inkRing(); b.append(ring); if (motion && !prev.days.includes(d)) ring.classList.add('draw'); }
       dayRow.append(b);
     }
-    g1.append(presetRow, dayRow);
+    const presetRow = el('div', 'wiz-chips rule-presets');
+    for (const [lbl, arr] of presetsDef) {
+      const pressed = curDays === arr.join(',');
+      const c = btn(lbl, 'chip', () => { draft.days = [...arr]; renderReminder(); });
+      c.type = 'button'; c.dataset.rule = 'days:' + lbl;
+      c.setAttribute('aria-pressed', String(pressed));
+      if (pressed) { const line = inkLine(); c.append(line); if (motion && prev.days.join(',') !== curDays) line.classList.add('draw'); }
+      presetRow.append(c);
+    }
+    g1.append(dayRow, presetRow);
 
-    const g2 = el('div', 'switch-row wiz-switch');
-    const g2txt = el('div', 'sr-text');
-    g2txt.append(el('strong', '', '本机已写完时不打扰'), el('small', '', '待提交作业在本地均已有完整草稿时跳过此次提醒'));
-    const g2sw = el('button', 'switch');
-    g2sw.type = 'button'; g2sw.setAttribute('role', 'switch');
-    g2sw.setAttribute('aria-checked', String(!!draft.skip_complete));
-    g2sw.setAttribute('aria-label', '本机已写完时不打扰');
-    g2sw.onclick = () => { draft.skip_complete = !draft.skip_complete; renderReminder(); };
-    g2.append(g2txt, g2sw);
+    const g2 = checkRow('skip_complete', '本机已写完时不打扰', '待提交作业都有完整草稿时，跳过这次提醒');
 
-    const g3 = el('div', 'wiz-card');
-    g3.append(el('div', 'wiz-lbl', '免打扰时段（此期间不弹提醒）'));
-    const qRow = el('div', 'wiz-chips');
+    const g3 = ruleSec('免打扰时段', '这段时间不弹提醒');
+    const qRow = el('div', 'wiz-chips wiz-quiet');
+    qRow.id = 'rem-quiet';
     for (const [val, lbl] of [['', '不限制'], ['23:00-07:30', '深夜 23:00–07:30'], ['22:30-07:00', '休息 22:30–07:00'], ['12:30-14:00', '午休 12:30–14:00']]) {
       const c = btn(lbl, 'chip', () => { draft.quiet = val; renderReminder(); });
-      c.type = 'button'; c.setAttribute('aria-pressed', String(draft.quiet === val));
+      c.type = 'button'; c.dataset.rule = 'quiet:' + val; c.setAttribute('aria-pressed', String(draft.quiet === val));
+      if (draft.quiet === val) markChip(c, motion && prev.quiet !== val);
       qRow.append(c);
     }
     g3.append(qRow);
-    sec.append(g1, g2, g3);
 
-    const foot = el('div', 'wiz-foot');
-    const prevBtn = btn('上一步', 'btn-quiet', () => { draft.step = 1; renderReminder(); });
-    const nextBtn = btn('下一步 · 加急与通知', 'btn-primary', () => { draft.step = 3; renderReminder(); }, 'arrow');
-    foot.append(prevBtn, nextBtn);
-    stage.append(sec, foot);
-  } else {
-    const sec = el('div', 'wiz-pane s3');
-    const g1 = el('div', 'wiz-card');
-    g1.append(el('div', 'wiz-lbl', '截止前加急提醒（独立追加通知，可多选）'));
-    const leadRow = el('div', 'wiz-chips');
+    const g4 = ruleSec('截止前加急', '可多选，到点再单独提醒一次');
+    const leadRow = el('div', 'wiz-chips wiz-quiet');
     for (const [h, lbl] of [[24, '截止前 24 小时'], [6, '截止前 6 小时'], [2, '截止前 2 小时']]) {
       const on = draft.lead_hours.includes(h);
       const c = btn(lbl, 'chip', () => {
         draft.lead_hours = on ? draft.lead_hours.filter(x => x !== h) : [...draft.lead_hours, h].sort((a, b) => b - a);
         renderReminder();
       });
-      c.type = 'button'; c.setAttribute('aria-pressed', String(on));
+      c.type = 'button'; c.dataset.rule = 'lead:' + h; c.setAttribute('aria-pressed', String(on));
+      if (on) markChip(c, motion && !prev.lead_hours.includes(h));
       leadRow.append(c);
     }
-    g1.append(leadRow);
+    g4.append(leadRow);
 
-    const g2 = el('div', 'switch-row wiz-switch');
-    const g2txt = el('div', 'sr-text');
-    g2txt.append(el('strong', '', '提醒前先静默刷新一次'), el('small', '', '确保最新截止时间和提交状态已从学习通同步'));
-    const g2sw = el('button', 'switch');
-    g2sw.type = 'button'; g2sw.setAttribute('role', 'switch');
-    g2sw.setAttribute('aria-checked', String(!!draft.auto_refresh));
-    g2sw.setAttribute('aria-label', '提醒前先静默刷新一次');
-    g2sw.onclick = () => { draft.auto_refresh = !draft.auto_refresh; renderReminder(); };
-    g2.append(g2txt, g2sw);
+    const g5 = checkRow('auto_refresh', '提醒前先静默刷新一次', '先从学习通同步最新的截止时间和提交状态');
 
-    const g3 = el('div', 'wiz-card');
-    g3.append(el('div', 'wiz-lbl', '通知样式'));
-    const seg = el('div', 'style-seg');
-    for (const [val, title, subText] of [['center', '通知中心静默留存', '进入系统通知中心，不常驻遮挡屏幕'], ['banner', '桌面横幅提醒', '屏幕右下角短暂浮现并自动收起']]) {
+    const g6 = ruleSec('通知样式');
+    const styleRow = el('div', 'wiz-chips wiz-quiet');
+    const styles = [['center', '通知中心静默留存', '进入系统通知中心，不常驻遮挡屏幕'], ['banner', '桌面横幅提醒', '屏幕右下角短暂浮现并自动收起']];
+    for (const [val, title] of styles) {
       const on = draft.notify_style === val;
-      const b = el('button', 'style-opt' + (on ? ' on' : ''));
-      b.type = 'button'; b.setAttribute('aria-pressed', String(on));
-      b.append(el('strong', '', title), el('small', '', subText));
-      b.onclick = () => { draft.notify_style = val; renderReminder(); };
-      seg.append(b);
+      const c = btn(title, 'chip', () => { draft.notify_style = val; renderReminder(); });
+      c.type = 'button'; c.dataset.rule = 'style:' + val; c.setAttribute('aria-pressed', String(on));
+      if (on) markChip(c, motion && prev.notify_style !== val);
+      styleRow.append(c);
     }
-    g3.append(seg);
+    const styleNote = el('p', 'rule-note', (styles.find(([v]) => v === draft.notify_style) || styles[0])[2]);
 
     const activePending = (S.records || []).filter(rec => rec.group === 'active' && (!draft.skip_complete || progressFor(rec).state !== 'complete'));
-    const pv = el('div', 'rem-preview-box');
-    const pvHead = el('div', 'rem-pv-head');
-    pvHead.append(icon('bell'), el('strong', '', `通知预览 · ${reminderDraftTime(draft)}`), el('span', 'rem-pv-style', draft.notify_style === 'banner' ? '桌面横幅' : '通知中心'));
-    const pvBody = el('div', 'rem-pv-body');
+    const pv = el('div', 'rem-preview-box rem-pv-line');
+    pv.append(icon('bell'));
+    const pvText = el('span', '');
+    const styleName = draft.notify_style === 'banner' ? '桌面横幅' : '通知中心';
     if (activePending.length) {
-      pvBody.append(el('div', 'rem-pv-sum', `${activePending.length} 项待提交 · ${formatDaysSummary(draft.days)}提醒`));
-      for (const rec of activePending.slice(0, 2)) {
-        pvBody.append(el('div', 'rem-pv-item', `${rec.course || '课程'} · ${rec.title || '作业'}`));
-      }
+      const first = activePending[0];
+      pvText.textContent = `预览 · ${reminderDraftTime(draft)} · ${activePending.length} 项待提交 · ${styleName} · ${first.course || '课程'} · ${first.title || '作业'}${activePending.length > 1 ? ' …' : ''}`;
     } else if ((S.records || []).some(rec => rec.group === 'active')) {
-      pvBody.append(el('div', 'rem-pv-sum', '当前待办本机已全部写完（按规则将自动跳过本次打扰）'));
+      pvText.textContent = `预览 · ${reminderDraftTime(draft)} · 本机已全部写完，按规则会跳过这次`;
     } else {
-      pvBody.append(el('div', 'rem-pv-sum', '示例：3 项待提交 · 今天 23:59 截止（1 项未作答）'));
+      pvText.textContent = `预览 · ${reminderDraftTime(draft)} · 示例：3 项待提交 · 今天 23:59 截止 · ${styleName}`;
     }
-    pv.append(pvHead, pvBody);
+    pv.append(pvText);
+    g6.append(styleRow, styleNote, pv);
 
-    sec.append(g1, g2, g3, pv, errorEl);
+    RULE_INK.set(draft, {days: [...draft.days], quiet: draft.quiet, lead_hours: [...draft.lead_hours], notify_style: draft.notify_style,
+      skip_complete: !!draft.skip_complete, auto_refresh: !!draft.auto_refresh});
+    sec.append(g1, g2, g3, g4, g5, g6, errorEl);
+    // 保存进行中：规则控件全部禁用，避免改了却没被保存
+    if (S.reminderSaving) for (const b of sec.querySelectorAll('button')) b.disabled = true;
 
     const foot = el('div', 'wiz-foot');
-    const prevBtn = btn('上一步', 'btn-quiet', () => { draft.step = 2; renderReminder(); });
+    const prevBtn = btn('上一步', 'btn-quiet', () => { draft.step = 1; renderReminder(); });
     const saveBtn = btn(draft.originalValue ? '保存更改' : '完成并保存', 'btn-primary', () => commitReminderWizard(draft), 'check');
     saveBtn.id = 'rem-save-btn';
     prevBtn.disabled = saveBtn.disabled = !!S.reminderSaving;
@@ -4582,6 +5013,7 @@ function renderReminderWizard(draft) {
 function renderReminder() {
   const body = $('#reminder-body'), dialog = $('#reminder-dialog'), r = S.reminder;
   const scrollTop = body.scrollTop;
+  const focusRule = body.contains(document.activeElement) ? document.activeElement.closest?.('[data-rule]')?.dataset.rule : null;
   body.replaceChildren(closeButton(dialog), el('div', 'sheet-eyebrow', '本机提醒'));
   const head = el('div', 'rem-title-row');
   head.append(titled('reminder-title', '作业提醒'));
@@ -4595,22 +5027,36 @@ function renderReminder() {
   if (!r) { body.append(el('p', 'sheet-text', '正在读取…')); return; }
 
   if (S.reminderEditing) {
-    body.append(renderReminderWizard(S.reminderEditing));
-    body.scrollTop = 0;
+    const draft = S.reminderEditing;
+    const sameStep = S.reminderRenderedStep && S.reminderRenderedStep.draft === draft && S.reminderRenderedStep.step === draft.step;
+    const wiz = renderReminderWizard(draft);
+    // 同一步里只是改选项：不重播入场动画，否则整页会闪一下
+    if (sameStep) wiz.classList.add('stay');
+    body.append(wiz);
+    S.reminderRenderedStep = {draft, step: draft.step};
+    // 同一步里改选项：留在原来的滚动位置，焦点回到刚点的那一项；换步骤才回到顶部
+    body.scrollTop = sameStep ? scrollTop : 0;
+    if (sameStep && focusRule) {
+      const target = [...body.querySelectorAll('[data-rule]')].find(n => n.dataset.rule === focusRule);
+      target?.focus({preventScroll: true});
+    }
     return;
   }
 
-  body.append(el('p', 'rem-description', '卡片式管理每日定时提醒，添加时通过双圈表盘和向导配置策略。'));
+  body.append(lineArt('bell', 'rem-art'));
+  body.append(el('p', 'rem-description', '到点后在电脑右下角提醒你还有哪些作业没写完。'));
 
   const slots = reminderSlots(r), next = slots[0], todayCount = slots.filter(slot => slot.day === '今天').length;
   const card = el('div', 'rem-status' + (r.enabled ? '' : ' off')), mark = el('span', 'rem-bell' + (r.enabled && Date.now() < S.bellRingUntil ? ' ringing' : '')), text = el('div', 'rem-status-text');
   mark.append(icon('bell'));
   if (!r.enabled) {
-    text.append(el('small', '', '提醒已关闭'), el('strong', '', '不会再弹出提醒'), el('span', '', '时间卡已保留，开启后恢复'));
+    text.append(el('small', '', '提醒已关闭'), el('strong', '', '不会再弹出提醒'), el('span', '', '提醒时间已保留，重新开启即可恢复'));
   } else if (!next) {
-    text.append(el('small', '', '下次提醒'), el('strong', '', '尚未设置'), el('span', '', '添加时间卡后生效'));
+    text.append(el('small', '', '下次提醒'), el('strong', '', '尚未设置'), el('span', '', '添加一个提醒时间后生效'));
   } else {
-    text.append(el('small', '', '下次提醒'), el('strong', '', `${next.day} ${next.value}`),
+    const when = el('strong', '');
+    when.append(document.createTextNode(next.day + ' '), el('span', 'rem-time', next.value));
+    text.append(el('small', '', '下次提醒'), when,
       el('span', '', `${left(next.target - Date.now())}${todayCount ? ` · 今天还有 ${todayCount} 次` : ''}`));
   }
   const sw = el('button', 'switch');
@@ -4632,10 +5078,10 @@ function renderReminder() {
 
   const wrap = el('div', 'rem-body' + (r.enabled ? '' : ' off'));
   const schedule = el('section', 'rem-section'), count = el('div', 'rem-head');
-  const addTop = btn('添加提醒', 'btn-primary btn-sm', () => openReminderWizard(null), 'plus');
+  const addTop = btn('添加提醒', 'btn-sm rem-add', () => openReminderWizard(null), 'plus');
   addTop.id = 'reminder-add';
   addTop.disabled = !r.enabled || !!S.reminderSaving || (r.times || []).length >= (r.max_times || 12);
-  count.append(el('strong', '', '时间卡片'), el('span', 'rem-count', `${(r.times || []).length} / ${r.max_times || 12}`), addTop);
+  count.append(el('strong', '', '提醒时间'), el('span', 'rem-count', `${(r.times || []).length} / ${r.max_times || 12}`), addTop);
   schedule.append(count);
 
   const list = el('div', 'tcards');
@@ -4678,7 +5124,7 @@ function renderReminder() {
     if (rule.skip_complete) tags.append(el('span', 'tcard-tag ok', '写完不打扰'));
     if (rule.quiet) tags.append(el('span', 'tcard-tag', `免打扰 ${rule.quiet}`));
     if (rule.lead_hours?.length) tags.append(el('span', 'tcard-tag warn', `截止前 ${rule.lead_hours.join('/')}h 加急`));
-    if (rule.auto_refresh) tags.append(el('span', 'tcard-tag', '前先刷新'));
+    if (rule.auto_refresh) tags.append(el('span', 'tcard-tag', '提醒前先刷新'));
     tags.append(el('span', 'tcard-tag muted', rule.notify_style === 'banner' ? '桌面横幅' : '通知中心'));
 
     tc.append(tcTop, tags);
@@ -4687,10 +5133,27 @@ function renderReminder() {
 
   if (!(r.times || []).length) {
     const empty = el('div', 'reminder-empty');
-    empty.append(icon('clock'), el('strong', '', '还没有提醒时间卡'), el('span', '', '点击上方「添加提醒」，使用谷歌时钟双圈表盘设定提醒时间与免打扰策略。'));
+    empty.append(icon('clock'), el('strong', '', '还没有提醒时间'), el('span', '', '点下面的常用时间一键添加，或点「添加提醒」自己选时间。'));
     list.append(empty);
   }
   schedule.append(list);
+
+  // One-click common times; the full wizard stays available for custom ones.
+  const presets = [['08:00', '早上'], ['12:30', '中午'], ['18:30', '傍晚'], ['21:30', '晚上']]
+    .filter(([val]) => !(r.times || []).includes(val));
+  if (presets.length && (r.times || []).length < (r.max_times || 12)) {
+    const quick = el('div', 'rem-quick');
+    quick.append(el('span', 'rem-quick-label', '常用时间'));
+    for (const [val, lbl] of presets) {
+      const b = btn(`${val} ${lbl}`, 'btn-sm btn-ghost', async () => {
+        await saveReminder({enabled: true, times: [...(S.reminder.times || []), val].sort(), rules: S.reminder.rules});
+        focusReminderTime(val);
+      }, 'plus');
+      b.disabled = !r.enabled || !!S.reminderSaving;
+      quick.append(b);
+    }
+    schedule.append(quick);
+  }
 
   if (S.reminderError) {
     const error = el('p', 'rem-error', S.reminderError); error.setAttribute('role', 'alert'); schedule.append(error);
@@ -4891,6 +5354,7 @@ $('#home').onclick = goHome;
 $('#home-top').onclick = goHome;
 $('#progress-filter').onchange = e => { S.progressFilter = e.target.value; S.filterEnter = true; renderList(); };
 $('#due-filter').onchange = e => { S.dueFilter = e.target.value; S.filterEnter = true; renderList(); };
+document.fonts?.ready.then(() => { fitSelect($('#progress-filter')); fitSelect($('#due-filter')); });
 $('#search').oninput = () => { S.filterEnter = true; renderList(); };
 $('#search').onkeydown = e => { if (e.key === 'Escape' && e.target.value) { e.target.value = ''; S.filterEnter = true; renderList(); } };
 $('#refresh').onclick = () => startAction('refresh');

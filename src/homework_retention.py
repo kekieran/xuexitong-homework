@@ -19,7 +19,7 @@ SUMMARY_FIELDS = frozenset(('key', 'title', 'course', 'status', 'availability',
     'source_notice_ids', 'entry_url', 'answer_url', 'work_url', 'list_url',
     'metadata_checked_at', 'status_checked_at', 'notice_sent', 'local_settings',
     'group', 'history_cleaned_at', 'source_kind', 'published_at', 'lab_report',
-    'draft_snapshot'))
+    'draft_snapshot', 'past_semester', 'past_semester_at'))
 
 
 def summary(record):
@@ -53,16 +53,17 @@ def clear_login_errors(sites):
     """Invalidate only a login error whose own platform has just been verified."""
     with engine.STATE_LOCK:
         state = engine.read_json(engine.STATE_FILE, {})
-        cleared = set()
+        cleared, titled = set(), set()
         for record in state.get('assignments', {}).values():
             if login_error(record) and sites.get(platform(record)):
                 cleared.add(f'{record.get("course")}：{record["content_error"]}')
+                titled.add(engine.read_warning(record, record['content_error']))
                 record.pop('content_error', None)
                 record.pop('content_attempted_at', None)
         if cleared:
             stats = state.get('last_stats', {})
             if 'warnings' in stats:
-                stats['warnings'] = [w for w in stats['warnings'] if w not in cleared]
+                stats['warnings'] = [w for w in stats['warnings'] if w not in cleared | titled]
             engine.save_state(state)
         return len(cleared)
 
@@ -168,7 +169,8 @@ def _clear_completed_warnings(state):
             continue
         canonical = engine.resolve_alias(aliases, key)
         counts = completed if overrides.get(canonical, {}).get('completed') else remaining
-        counts[f'{record.get("course")}：{error}'] += 1
+        for text in {f'{record.get("course")}：{error}', engine.read_warning(record, error)}:
+            counts[text] += 1
     # Several assignments can produce the same course/error string. Keep the
     # copies still needed by unfinished assignments, even if errors were cached.
     current = Counter(w for w in warnings if isinstance(w, str))

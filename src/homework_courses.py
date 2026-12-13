@@ -563,6 +563,43 @@ def _record_latest_datetime(record: dict) -> datetime | None:
     return latest
 
 
+def _record_course_pair(record: dict) -> tuple[str, str]:
+    for field in ('entry_url', 'work_url', 'list_url', 'answer_url'):
+        c, cl = dom.course_class_pair(record.get(field))
+        if c and cl:
+            return c, cl
+    if isinstance(record.get('lab_report'), dict):
+        return str(record['lab_report'].get('course_id') or ''), ''
+    return '', ''
+
+
+def _record_course_id(record: dict) -> str:
+    return _record_course_pair(record)[0]
+
+
+def _started_before_term(course: dict, term_start: datetime) -> bool:
+    start_dt = _parse_date(course.get('start_date'))
+    return bool(start_dt and start_dt < term_start - timedelta(days=45))
+
+
+def _record_published_datetime(record: dict) -> datetime | None:
+    """Latest date the platform itself gave this assignment (not when we last synced it)."""
+    latest = None
+    for field in ('deadline', 'start', 'notice_sent', 'published_at'):
+        raw = record.get(field)
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(raw))
+            if dt.tzinfo:
+                dt = dt.astimezone().replace(tzinfo=None)
+        except ValueError:
+            dt = _parse_date(raw)
+        if dt and (latest is None or dt > latest):
+            latest = dt
+    return latest
+
+
 def archive_past_semester_records(
     state: dict,
     catalog_courses: list[dict],
@@ -570,13 +607,36 @@ def archive_past_semester_records(
     now: datetime | None = None,
     draft_keys: set[str] | None = None,
 ) -> int:
-    """Move past-semester records into read-only state['archived_semesters'] on upgrade sync."""
+    """Mark past-semester records so record_group() files them under history.
+
+    A record counts as past-semester when its course is no longer in this term
+    (catalog), or when everything the platform dated on it (publish, start,
+    notice, deadline) is more than two weeks before this term started.
+    Records with a future deadline stay current. Undated pending records and
+    records with drafts are marked too; the history view keeps drafts the
+    retention pass is not allowed to drop. Records from the old hidden
+    archive are restored into the list as history. draft_keys is accepted for
+    compatibility and no longer protects a record.
+    """
     now = now or datetime.now()
     assignments = state.get('assignments')
-    if not isinstance(assignments, dict) or not assignments:
+    if not isinstance(assignments, dict):
         return 0
 
-    term_start, current_label = calibrate_term_start(catalog_courses, now=now)
+    # Older versions hid past-semester records in a separate bucket; bring them
+    # back so they show up in history instead of disappearing.
+    hidden = state.pop('archived_semesters', None)
+    if isinstance(hidden, dict):
+        for key, record in hidden.items():
+            if isinstance(record, dict) and key not in assignments:
+                restored = {k: v for k, v in record.items() if k not in ('archived_at', 'archived_reason')}
+                restored['past_semester'] = record.get('archived_reason') or 'catalog_past_semester'
+                restored['past_semester_at'] = record.get('archived_at') or shared.iso_timestamp()
+                assignments[key] = restored
+    if not assignments:
+        return 0
+
+    term_start, current_label = calibrate_term_start(catalog_courses or [], now=now)
     by_pair: dict[tuple[str, str], list[dict]] = {}
     by_cid: dict[str, list[dict]] = {}
     for item in catalog_courses or ():
@@ -589,11 +649,18 @@ def archive_past_semester_records(
         if cid:
             by_cid.setdefault(cid, []).append(item)
 
-    archived_bucket = state.setdefault('archived_semesters', {})
-    archived_count = 0
+    # Courses with any dated homework in this semester are still in use.
+    active_cids: set[str] = set()
+    for record in assignments.values():
+        latest_dt = _record_latest_datetime({k: record.get(k) for k in ('deadline', 'start')})
+        if latest_dt and latest_dt >= term_start:
+            active_cids.add(_record_course_id(record))
+    active_cids.discard('')
+
+    marked = 0
     for key in list(assignments.keys()):
         record = assignments[key]
-        if draft_keys and key in draft_keys:
+        if not isinstance(record, dict):
             continue
         dl = None
         if record.get('deadline'):
@@ -604,44 +671,42 @@ def archive_past_semester_records(
             except ValueError:
                 dl = None
         if dl and dl > now:
+            # A future deadline means the platform still expects work: keep it current.
+            if record.pop('past_semester', None):
+                record.pop('past_semester_at', None)
             continue
-        if record.get('status') == 'pending' and not dl and record.get('deadline_kind') == 'none':
+        if record.get('past_semester'):
             continue
 
-        cid, clazz = '', ''
-        for field in ('entry_url', 'work_url', 'list_url', 'answer_url'):
-            c, cl = dom.course_class_pair(record.get(field))
-            if c and cl:
-                cid, clazz = c, cl
-                break
-        if not cid and isinstance(record.get('lab_report'), dict):
-            cid = str(record['lab_report'].get('course_id') or '')
-
-        is_past = False
+        cid, clazz = _record_course_pair(record)
         reason = ''
         matched = by_pair.get((cid, clazz)) if (cid and clazz) else by_cid.get(cid)
         if matched:
             if all(not is_current_semester_course(m, term_start=term_start, now=now, current_label=current_label) for m in matched):
-                is_past = True
                 reason = 'catalog_past_semester'
+            elif cid not in active_cids and all(_started_before_term(m, term_start) for m in matched):
+                # The platform keeps a two-year end date on every class, so an
+                # old course still looks open; it started in an earlier term and
+                # has nothing dated in this one.
+                reason = 'catalog_started_earlier'
         else:
             tag = extract_semester_tag(record.get('course') or '')
             if tag and tag != current_label:
                 latest_dt = _record_latest_datetime(record)
                 if latest_dt is None or latest_dt < term_start - timedelta(days=14):
-                    is_past = True
                     reason = f'tag:{tag}'
+        if not reason:
+            published = _record_published_datetime(record)
+            if published and published < term_start - timedelta(days=14):
+                reason = 'published_before_term'
 
-        if is_past:
-            copy_rec = dict(record)
-            copy_rec['archived_at'] = shared.iso_timestamp()
-            copy_rec['archived_reason'] = reason
-            archived_bucket[key] = copy_rec
-            del assignments[key]
-            archived_count += 1
+        if reason:
+            record['past_semester'] = reason
+            record['past_semester_at'] = shared.iso_timestamp()
+            marked += 1
 
     state['semester_archive_label'] = current_label
-    return archived_count
+    return marked
 
 
 # ---------------------------------------------------------------------------

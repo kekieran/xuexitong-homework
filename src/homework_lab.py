@@ -358,6 +358,32 @@ def dispose_response(response):
             pass
 
 
+ENDPOINT_LABELS = {
+    'list': '列表',
+    'report': '详情',
+    'fill': '作答信息',
+    'children': '组合报告列表',
+    'instructions': '作业说明',
+    'edit_form': '表单入口',
+}
+
+
+def _is_timeout(exc):
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    return 'timeout' in name or 'timed out' in str(exc).lower()
+
+
+def _looks_like_login_page(response):
+    try:
+        text = response.text()
+    except Exception:
+        return False
+    head = str(text or '')[:4000]
+    return bool(re.search(r'passport2|用户登录|请先登录|统一身份认证', head, re.I))
+
+
 def _get(context, origin, endpoint, params):
     origin = trusted_origin(origin)
     if not origin or endpoint not in READ_PATHS:
@@ -368,22 +394,32 @@ def _get(context, origin, endpoint, params):
         # The platform's request wrapper injects both names for every GET.
         params.update(deptId=fid, fid=fid)
     url = origin + '/lab/api' + READ_PATHS[endpoint]
+    label = ENDPOINT_LABELS.get(endpoint, '作业')
     response = None
     try:
-        try:
-            response = context.request.get(url, params=params, timeout=18000, max_redirects=0,
-                headers={'Referer': origin + '/lab/', 'X-Requested-With': 'XMLHttpRequest', 'server': 'true'})
-        except Exception:
-            # Request exceptions can contain cookies and signed URLs. Never expose them.
-            raise RuntimeError('作业读取失败，请检查网络或重新登录') from None
+        for attempt in range(2):
+            try:
+                response = context.request.get(url, params=params, timeout=18000, max_redirects=0,
+                    headers={'Referer': origin + '/lab/', 'X-Requested-With': 'XMLHttpRequest', 'server': 'true'})
+                break
+            except Exception as exc:
+                # Request exceptions can contain cookies and signed URLs. Never
+                # expose them: classify by type and a fixed marker only.
+                if _is_timeout(exc):
+                    if attempt == 0:
+                        continue  # read-only GET: one retry for a slow server
+                    raise RuntimeError(f'实验报告{label}读取超时，学习通响应较慢，请稍后再刷新') from None
+                raise RuntimeError(f'实验报告{label}连接失败，请检查网络后再刷新') from None
         if response.status in (401, 403) or 300 <= response.status < 400:
             raise RuntimeError('LOGIN_REQUIRED:' + urlsplit(origin).hostname)
         if response.status >= 400:
-            raise RuntimeError(f'作业读取失败（HTTP {response.status}）')
+            raise RuntimeError(f'实验报告{label}读取失败（HTTP {response.status}）')
         try:
             payload = response.json()
         except Exception:
-            raise RuntimeError('作业读取失败，请检查网络或重新登录') from None
+            if _looks_like_login_page(response):
+                raise RuntimeError('LOGIN_REQUIRED:' + urlsplit(origin).hostname) from None
+            raise RuntimeError(f'实验报告{label}接口返回了网页而不是数据，平台可能暂时异常，请稍后再刷新') from None
         if not isinstance(payload, dict):
             raise RuntimeError('作业接口返回格式无法识别')
         if str(payload.get('code')) == '1005':

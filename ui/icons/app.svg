@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e0896a"/>
+      <stop offset="1" stop-color="#c15f3c"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="lift" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#5a2412" flood-opacity=".28"/>
+    </filter>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <path d="M0 116A116 116 0 0 1 116 0h280a116 116 0 0 1 116 116v58C380 214 132 214 0 174z" fill="url(#sheen)"/>
+  <g filter="url(#lift)">
+    <path d="M150 104h158l62 62v222a22 22 0 0 1-22 22H150a22 22 0 0 1-22-22V126a22 22 0 0 1 22-22z" fill="#faf9f5"/>
+    <path d="M308 104v44a18 18 0 0 0 18 18h44z" fill="#ecdccd"/>
+  </g>
+  <rect x="168" y="168" width="104" height="18" rx="9" fill="#e3d6c8"/>
+  <rect x="168" y="208" width="152" height="18" rx="9" fill="#e3d6c8"/>
+  <path d="M184 302l44 42 88-96" fill="none" stroke="#c96442" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

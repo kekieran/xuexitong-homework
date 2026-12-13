@@ -25,6 +25,7 @@ import homework_runtime as runtime
 import homework_shared as shared
 import homework_lab as lab
 import homework_school as school
+from homework_navigation import IDENTITY_MISMATCH, LIST_ENTRY_ERRORS
 
 _DEFAULT_SYNC_PLAYWRIGHT = sync_playwright
 
@@ -466,6 +467,9 @@ def record_group(item):
     item = effective_record(item)
     local = item['local_settings']
     if local.get('completed') or local.get('resolution') in {'mark_completed', 'dismiss_notice'}:
+        return 'history'
+    # 旧学期的作业归入历史；用户手动确认仍需完成的除外。
+    if item.get('past_semester') and local.get('resolution') != 'confirm_active':
         return 'history'
     if item.get('status') == 'submitted' or item.get('availability') == 'closed' or item.get('lifecycle_status') == 'closed_unsubmitted':
         return 'history'
@@ -969,8 +973,56 @@ def _handle_read_error(state, record, key, exc, verified_sites, stats):
         except Exception:
             pass
     reason = safe_error(exc)
-    record['content_error'] = '该课程的平台需要重新登录' if 'LOGIN_REQUIRED' in reason else reason
-    stats['warnings'].append(f'{record.get("course")}：{record["content_error"]}')
+    if 'LOGIN_REQUIRED' in reason:
+        reason = '该课程的平台需要重新登录'
+    elif reason in LIST_ENTRY_ERRORS and _is_overdue_pending(record):
+        reason = OVERDUE_UNVERIFIABLE
+    record['content_error'] = reason
+    _note_read_failure(record, reason)
+    stats['warnings'].append(read_warning(record, reason))
+
+
+OVERDUE_UNVERIFIABLE = '已过截止时间，课程作业列表里找不到这份作业的可用入口，暂时无法核实是否已提交，请在学习通原网页确认'
+REPEATED_ERROR_BACKOFF = timedelta(hours=24)  # the same failure twice in a row waits this long
+
+
+def read_warning(record, reason):
+    """`课程：原因【作业标题】`; the UI splits on the first full-width colon."""
+    title = re.sub(r'[【】]', '', str(record.get('title') or '')).strip()
+    return f'{record.get("course")}：{reason}' + (f'【{title}】' if title else '')
+
+
+def _is_overdue_pending(record):
+    deadline = parse_datetime(record.get('deadline'))
+    return record.get('status') == 'pending' and deadline is not None and deadline <= datetime.now()
+
+
+def _note_read_failure(record, reason):
+    previous = record.get('read_failure') or {}
+    same = previous.get('error') == reason and previous.get('deadline') == record.get('deadline')
+    record['read_failure'] = {
+        'error': reason,
+        'deadline': record.get('deadline'),
+        'count': (int(previous.get('count') or 0) + 1) if same else 1,
+        'at': now_iso(),
+    }
+
+
+def repeated_failure_backoff(record, now=None):
+    """True when the same read error happened twice in a row recently.
+
+    Such an error is deterministic (the page simply cannot be verified), so it
+    is retried once a day instead of on every pass and every pass's warning.
+    Login errors are excluded: they are cleared as soon as the user logs in.
+    """
+    failure = record.get('read_failure') or {}
+    error = record.get('content_error')
+    if not error or failure.get('error') != error or '登录' in error:
+        return False
+    if failure.get('deadline') != record.get('deadline') or int(failure.get('count') or 0) < 2:
+        return False
+    at = parse_datetime(failure.get('at'))
+    return bool(at and (now or datetime.now()) - at < REPEATED_ERROR_BACKOFF)
 
 
 def collect_notices(context, state, stats, *, _sink=None):
@@ -2114,7 +2166,29 @@ def read_content(context, record, stats):
     stats['details'] += 1
     tried_paths = [{'level': 'L1', 'name': '直连作业入口', 'url': url, 'reason': '已请求'}]
     from homework_navigation import resolve_empty_work_fallback, resolve_work_page
-    markup, final = resolve_work_page(context, record, fetch_html)
+    try:
+        markup, final = resolve_work_page(context, record, fetch_html)
+    except ValueError as exc:
+        if str(exc) != IDENTITY_MISMATCH:
+            raise
+        # The entry redirected to a page whose IDs cannot be proven to be this
+        # task (typical for practice/group tasks). Claim it from the course's
+        # mooc2 work list instead: unique ID match, else unique exact title.
+        claim_url = next((u for u in dom.record_urls(record) if all(dom.course_class_pair(u))), url)
+        fallback = resolve_empty_work_fallback(context, record, claim_url, '', fetch_html,
+                                               asset=asset_downloader(context))
+        if isinstance(fallback, dict) and fallback.get('mode') == 'renwu_task':
+            tried_paths.append({'level': 'L3', 'name': '课程作业列表认领', 'reason': '实践/分组任务'})
+            _apply_renwu_fallback(record, fallback)
+            record['content_entry_checked'] = url
+            update_field_sources(record)
+            return
+        if not (isinstance(fallback, dict) and fallback.get('mode') == 'html' and fallback.get('markup')):
+            raise
+        tried_paths.append({'level': 'L3', 'name': '课程作业列表认领', 'url': fallback.get('final'), 'reason': '标识不一致后按列表唯一匹配'})
+        markup, final = fallback['markup'], fallback.get('final') or url
+        if fallback.get('card_status') in {'pending', 'submitted'} and record.get('status') in {None, '', 'unknown'}:
+            record['status'] = fallback['card_status']
     if final != url:
         tried_paths.append({'level': 'L2', 'name': '入口导航解析', 'url': final, 'reason': '已跳转至作答页'})
     if not (record.get('status') == 'submitted' and re.search(r'/getallwork', urlsplit(final).path, re.I)):
@@ -2701,7 +2775,12 @@ def _collect_eligible_records(state, stats, force_key=None):
         valid = record.get('content_version') == CONTENT_VERSION and bool(record.get('questions'))
         checked = parse_datetime(record.get('content_last_read') or record.get('metadata_checked_at'))
         due = record.get('metadata_needs_check') or not checked or datetime.now() - checked > METADATA_MAX_AGE or needs_overdue_probe
-        if (record.get('content_error') == '网页作业标识与目标不一致，已停止读取'
+        if not force_key and repeated_failure_backoff(record):
+            # The same deterministic failure twice in a row: retry daily,
+            # not on every pass (its error stays visible on the record).
+            stats['cache_hits'] += 1
+            continue
+        if (record.get('content_error') == IDENTITY_MISMATCH
                 and not record.get('alias_retry_done')):
             record['alias_retry_done'] = True
             attempted = None
@@ -2911,8 +2990,8 @@ def _check_once(headless=True, force_key=None, on_auth=None):
                 reconcile_aliases(state)
                 courses.heal_unnamed_courses(state, log_fn=log)
                 cat_courses = (state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else None
-                if isinstance(cat_courses, list) and cat_courses:
-                    courses.archive_past_semester_records(state, cat_courses, draft_keys=_nonempty_draft_keys())
+                # 没有课程目录时仍按发布时间判断旧学期（开学时间退回自然学期窗口）。
+                courses.archive_past_semester_records(state, cat_courses if isinstance(cat_courses, list) else [])
                 eligible = _collect_eligible_records(state, stats, force_key=None)
                 _read_eligible_records(context, state, stats, eligible, verified_sites)
             else:

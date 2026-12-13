@@ -65,19 +65,26 @@ def environment_ready(root: Path) -> bool:
 
 
 @contextmanager
-def setup_lock(root: Path):
-    # The OS releases this lock even if the installer is terminated.
+def setup_lock(root: Path, wait: float = 0):
+    # The OS releases this lock even if the installer is terminated. `wait` seconds:
+    # a second start (a quick double click) waits for the first instead of failing.
     import msvcrt
     with (root / '.environment-setup.lock').open('a+b') as handle:
-        handle.seek(0)
-        if not handle.read(1):
-            handle.write(b'0')
-            handle.flush()
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            raise RuntimeError('Another installation/startup is preparing this project. Please wait and try again.') from None
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                # Reading a byte another process has locked also fails, so it is retried too.
+                handle.seek(0)
+                if not handle.read(1):
+                    handle.write(b'0')
+                    handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Another installation/startup is preparing this project. Please wait and try again.') from None
+                time.sleep(0.5)
         try:
             yield
         finally:
@@ -170,10 +177,13 @@ def main() -> int:
         print('Please use a one-click .cmd entry point to prepare this environment.', file=sys.stderr)
         return 1
     try:
-        with setup_lock(ROOT):
+        with setup_lock(ROOT, wait=180 if args.mode == 'start' else 0):
             interpreter = prepare_environment(ROOT, base)
         if args.mode == 'start':
-            subprocess.Popen([str(interpreter.with_name('pythonw.exe')), str(ROOT / 'src' / 'homework_app.py')], cwd=ROOT)
+            # The assistant outlives this script: give it no inherited output pipes, so a
+            # launcher that reads this script's output is not kept waiting by it.
+            subprocess.Popen([str(interpreter.with_name('pythonw.exe')), str(ROOT / 'src' / 'homework_app.py')], cwd=ROOT,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
             print('Assistant started.', flush=True)
         elif args.mode in ('check', 'login', 'chrome'):
             target = ([str(ROOT / 'src' / 'homework_runtime.py'), '--chrome'] if args.mode == 'chrome'

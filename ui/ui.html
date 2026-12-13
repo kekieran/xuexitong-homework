@@ -5,13 +5,14 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="app-token" content="__APP_TOKEN__">
 <title>学习通作业助手</title>
+<link rel="icon" href="/icons/app.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/ui.css">
 <script src="/workspace.js" defer></script>
+<script src="/island.js" defer></script>
 <script src="/ui.js" defer></script>
 <script src="/ai.js" defer></script>
 </head>
 <body>
-<div id="rail" class="rail" aria-hidden="true" hidden><i></i></div>
 <div id="app" class="app" data-view="list">
 
   <aside class="sidebar" aria-label="作业导航">
@@ -36,7 +37,6 @@
         <input id="search" type="search" placeholder="搜索课程或作业" aria-label="搜索课程或作业" autocomplete="off">
         <kbd aria-hidden="true">/</kbd>
       </label>
-      <div id="search-meta" class="search-meta" hidden></div>
       <div class="tabs" role="tablist" aria-label="作业分组">
         <button class="tab" role="tab" data-group="active" type="button">待完成<span class="tab-count" id="count-active">0</span></button>
         <button class="tab" role="tab" data-group="review" type="button">待核实<span class="tab-count" id="count-review">0</span></button>
@@ -49,7 +49,6 @@
       </div></div></div>
     </div>
 
-    <div id="diff-ribbon-slot" class="rib-slot" aria-live="polite"></div>
     <nav id="assignment-list" class="assignment-list" aria-label="作业"></nav>
 
     <div class="side-foot">
@@ -85,16 +84,15 @@
       <button id="back" class="btn btn-ghost back" type="button"><span data-icon="back"></span>列表</button>
       <button id="home-top" class="btn btn-ghost home-top" type="button"><span data-icon="home"></span>首页</button>
       <div id="crumb" class="crumb"></div>
-      <div id="top-save" class="save-pill" role="status" hidden></div>
     </header>
-    <div id="banners" class="banners" aria-live="polite"></div>
+    <div id="island" class="island" role="status" aria-live="polite" hidden></div>
     <section id="detail" class="detail" aria-label="作业详情"></section>
     <div id="dock" class="dock" hidden></div>
   </main>
 </div>
 
 
-<div id="toasts" class="toasts" aria-live="polite"></div>
+<svg class="island-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="island-glass" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB"><feFlood flood-color="rgb(128,128,128)" result="neutral"/><feImage x="0" y="0" width="10" height="10" preserveAspectRatio="none" result="mapImg"/><feComposite in="mapImg" in2="neutral" operator="over" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="49" xChannelSelector="R" yChannelSelector="G" result="dr"/><feColorMatrix in="dr" type="matrix" values="1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="r"/><feDisplacementMap in="SourceGraphic" in2="map" scale="45" xChannelSelector="R" yChannelSelector="G" result="dg"/><feColorMatrix in="dg" type="matrix" values="0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0" result="g"/><feDisplacementMap in="SourceGraphic" in2="map" scale="41" xChannelSelector="R" yChannelSelector="G" result="db"/><feColorMatrix in="db" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 1 0" result="b"/><feBlend in="r" in2="g" mode="screen" result="rg"/><feBlend in="rg" in2="b" mode="screen" result="rgb"/><feGaussianBlur in="rgb" stdDeviation="0.6"/></filter><filter id="island-goo" x="-30%" y="-60%" width="160%" height="260%" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceGraphic" stdDeviation="7" result="b"/><feColorMatrix in="b" type="matrix" values="0 0 0 0 1  0 0 0 0 .99  0 0 0 0 .97  0 0 0 24 -11" result="shape"/><feGaussianBlur in="shape" stdDeviation="2.5" result="soft"/><feSpecularLighting in="soft" surfaceScale="5" specularConstant="1.1" specularExponent="28" lighting-color="#ffffff" result="spec"><fePointLight x="200" y="-120" z="180"/></feSpecularLighting><feComposite in="spec" in2="shape" operator="in" result="specIn"/><feMorphology in="shape" operator="erode" radius="1.2" result="er"/><feComposite in="shape" in2="er" operator="out" result="rim"/><feColorMatrix data-body="" in="shape" type="matrix" values="0 0 0 0 1  0 0 0 0 .99  0 0 0 0 .97  0 0 0 .34 0" result="body"/><feColorMatrix in="rim" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .9 0" result="rimW"/><feGaussianBlur in="shape" stdDeviation="6" result="sh0"/><feOffset in="sh0" dy="5" result="sh1"/><feColorMatrix in="sh1" type="matrix" values="0 0 0 0 .16  0 0 0 0 .12  0 0 0 0 .08  0 0 0 .22 0" result="shadow"/><feMerge><feMergeNode in="shadow"/><feMergeNode in="body"/><feMergeNode in="specIn"/><feMergeNode in="rimW"/></feMerge></filter></svg>
 
 <dialog id="login-dialog" class="sheet" aria-labelledby="login-title">
   <div class="sheet-body" id="login-body"></div>

@@ -14,6 +14,8 @@ window.HomeworkAI = (() => {
   const deleteTimers = new Map();
   const lastTestById = new Map();
   const settling = new Set();
+  // 边答边显示：已经点亮并填入的题目
+  let live = {key: null, ids: new Set(), fetching: false};
   const settingsDialog = $('#ai-settings-dialog');
 
   function getTestState(id) {
@@ -100,14 +102,13 @@ window.HomeworkAI = (() => {
     body.replaceChildren();
     const wrap = el('div', 'a1');
     wrap.append(closeButton(settingsDialog), el('div', 'sheet-eyebrow', 'AI 模型'));
+    wrap.append(lineArt('pen', 'a1-art'));
     const head = el('div', 'a1-head');
     const headLeft = el('div', 'a1-head-text');
     const title = el('h2', 'sheet-title', '模型配置'); title.id = 'ai-settings-title';
     const sub = el('p', 'a1-sub', '');
     headLeft.append(title, sub);
-    const addBtn = btn('添加配置', 'btn-primary btn-sm', () => openDrawer('__new__'), 'plus');
-    addBtn.id = 'ai-add-profile';
-    head.append(headLeft, addBtn);
+    head.append(headLeft);
     wrap.append(head);
 
     const library = el('section', 'a1-sec');
@@ -115,13 +116,15 @@ window.HomeworkAI = (() => {
     const grid = el('div', 'a1-grid');
     const addCard = el('button', 'pcard pcard-add');
     addCard.type = 'button';
-    addCard.append(icon('plus'), el('strong', '', '新建配置'), el('span', '', '添加 GPT / Claude / Gemini / DeepSeek 或本地接口'));
+    addCard.id = 'ai-add-profile';
+    addCard.setAttribute('aria-label', '添加配置');
+    addCard.append(icon('plus'), el('strong', '', '添加配置'), el('span', '', 'GPT / Claude / Gemini / DeepSeek 或本地接口'));
     addCard.onclick = () => openDrawer('__new__');
     grid.append(addCard);
     library.append(grid);
     wrap.append(library);
     body.append(wrap);
-    shellRefs = {body, wrap, sub, addBtn, grid, addCard, cards: new Map()};
+    shellRefs = {body, wrap, sub, addBtn: addCard, grid, addCard, cards: new Map()};
     return shellRefs;
   }
 
@@ -134,8 +137,9 @@ window.HomeworkAI = (() => {
     };
     const top = el('div', 'pcard-top');
     const mark = el('span', 'mark');
+    const markHost = inkHost(mark);
     const statusBadge = el('span');
-    top.append(mark, statusBadge);
+    top.append(markHost, statusBadge);
 
     const bodyBox = el('div', 'pcard-meta');
     const h4 = el('h4');
@@ -194,7 +198,7 @@ window.HomeworkAI = (() => {
     removeBtn.title = '删除配置';
     foot.append(useBtn, editBtn, removeBtn);
     card.append(top, bodyBox, tags, foot);
-    card._refs = {top, mark, statusBadge, h4, modelLine, tagProto, tagVision, tagKey, foot, useBtn, editBtn, removeBtn};
+    card._refs = {top, mark, markHost, statusBadge, h4, modelLine, tagProto, tagVision, tagKey, foot, useBtn, editBtn, removeBtn};
     patchCard(card, id, item, active);
     return card;
   }
@@ -203,6 +207,10 @@ window.HomeworkAI = (() => {
     const r = card._refs;
     const brand = BRANDS[item.provider] || BRANDS.custom;
     card.className = 'pcard' + (active ? ' active' : '') + (selected === id ? ' editing' : '');
+    // 切换到这一项时，手绘圈现场画一遍；第一次渲染不画
+    if (active && card._wasActive === false) drawInkRing(r.markHost);
+    else if (!active) r.markHost.querySelector('.ink-ring')?.classList.remove('draw');
+    card._wasActive = active;
     r.mark.className = 'mark ' + brand.cls;
     r.mark.textContent = brand.glyph;
     r.statusBadge.className = active ? 'tag-use' : 'tag-idle';
@@ -213,6 +221,7 @@ window.HomeworkAI = (() => {
     const supportsVision = item.provider !== 'custom' || item.vision;
     r.tagVision.className = 'ptag' + (supportsVision ? ' ok' : '');
     r.tagVision.textContent = supportsVision ? '支持识图' : '仅文字';
+    r.tagKey.className = 'ptag' + (item.has_key ? '' : ' warn');
     r.tagKey.textContent = item.has_key ? '已设密钥' : '未设密钥';
 
     if (active) {
@@ -315,6 +324,7 @@ window.HomeworkAI = (() => {
     const keyLbl = el('label', '', 'API 密钥'); keyLbl.setAttribute('for', 'ai-api-key');
     keyField.append(keyLbl, inpWrap);
     shBody.append(keyField);
+
 
     const vision = el('input');
     vision.id = 'ai-vision';
@@ -649,32 +659,85 @@ window.HomeworkAI = (() => {
       try {
         config = await api('/api/ai/settings'); updateLabel();
         if (!config.profiles[config.active]?.ready) { await openSettings(); return; }
-        await startAction('ai', r.key);
+        const open = openCounts(r);
+        if (open.essay && open.objective) { openScopeMenu(button, r, open); return; }
+        await startAction('ai', r.key, {scope: 'all'});
       } catch (e) { toast(e.message, 'error'); }
-    }, writing ? 'loader' : 'pen');
+    }, writing ? 'loader' : 'sparkle');
     button.id = 'ai-solve';
     button.disabled = S.job.busy || !S.online || !r.questions?.length;
     button.title = '只处理未作答的题目，不覆盖已有答案';
     return button;
   }
 
+  const OBJECTIVE = ['single', 'multiple', 'judgment', 'blank'];
+  function openCounts(r) {
+    const answers = drafts.get(r.key)?.answers || {};
+    const open = (r.questions || []).filter(q => !answered(answers[q.id]));
+    return {essay: open.filter(q => q.type === 'essay').length, objective: open.filter(q => OBJECTIVE.includes(q.type)).length};
+  }
+  // 同时有简答题和选择/填空题时，先选作答范围
+  let scopeMenu = null;
+  function closeScopeMenu() {
+    if (!scopeMenu) return;
+    const menu = scopeMenu; scopeMenu = null;
+    menu.cleanup();
+    if (REDUCED_MOTION()) { menu.remove(); return; }
+    menu.animate([{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'translateY(6px) scale(.98)'}], {duration: 140, easing: 'ease-in'}).finished.then(() => menu.remove(), () => menu.remove());
+  }
+  function openScopeMenu(anchor, r, open) {
+    if (scopeMenu) { closeScopeMenu(); return; }
+    const menu = el('div', 'ai-scope-menu');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'AI 作答范围');
+    const item = (title, sub, scope, iconName) => {
+      const b = el('button', 'ai-scope-item');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitem');
+      const text = el('span', 'ai-scope-text');
+      text.append(el('b', '', title), el('small', '', sub));
+      b.append(icon(iconName), text);
+      b.onclick = async () => {
+        closeScopeMenu();
+        try { await startAction('ai', r.key, {scope}); } catch (e) { toast(e.message, 'error'); }
+      };
+      return b;
+    };
+    menu.append(
+      item('只答选择、填空', `${open.objective} 题 · 简答题留给自己写`, 'objective', 'check'),
+      item('全部作答', `${open.objective + open.essay} 题 · 含 ${open.essay} 道简答题`, 'all', 'sparkle'),
+    );
+    document.body.append(menu);
+    const rect = anchor.getBoundingClientRect(), w = menu.offsetWidth, h = menu.offsetHeight;
+    menu.style.left = Math.max(8, Math.min(innerWidth - w - 8, rect.left + rect.width / 2 - w / 2)) + 'px';
+    menu.style.top = Math.max(8, rect.top - h - 10) + 'px';
+    if (!REDUCED_MOTION()) menu.animate([{opacity: 0, transform: 'translateY(8px) scale(.97)'}, {opacity: 1, transform: 'none'}], {duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)'});
+    const onDown = e => { if (!menu.contains(e.target) && !anchor.contains(e.target)) closeScopeMenu(); };
+    const onKey = e => { if (e.key === 'Escape') { closeScopeMenu(); anchor.focus(); } };
+    const onMove = () => closeScopeMenu();
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    addEventListener('resize', onMove);
+    document.querySelector('#detail')?.addEventListener('scroll', onMove, {passive: true});
+    menu.cleanup = () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+      removeEventListener('resize', onMove);
+      document.querySelector('#detail')?.removeEventListener('scroll', onMove);
+    };
+    scopeMenu = menu;
+    menu.querySelector('button').focus();
+  }
+
   function lockInputs(r) {
     const locked = !!r && (settling.has(r.key) || S.job.busy && S.job.action === 'ai' && S.job.key === r.key);
     const detail = $('#detail');
     detail.classList.toggle('ai-locked', locked);
-    const col = detail.querySelector('.column');
-    const existingBox = col?.querySelector('.ai-solving-box');
-    if (locked && col) {
-      if (!existingBox) {
-        const box = el('div', 'ai-solving-box'), head = el('div', 'ai-solving-head');
-        head.append(icon('sparkle'), el('span', '', S.job.message || 'AI 正在思考并填写答案…'));
-        box.append(head, Object.assign(el('div', 'ai-sk-bar'), {style: 'width:92%'}), Object.assign(el('div', 'ai-sk-bar'), {style: 'width:70%'}));
-        const qnav = col.querySelector('.qnav');
-        if (qnav) qnav.after(box);
-        else col.querySelector('.hero')?.after(box);
-      }
-    } else if (existingBox) {
-      existingBox.remove();
+    // 进度由灵动岛显示，详情页不再插入「AI 作答中」提示栏。
+    detail.querySelector('.ai-solving-box')?.remove();
+    const ready = locked && live.key === r?.key ? live.ids : new Set();
+    for (const card of document.querySelectorAll('#detail .question')) {
+      card.classList.toggle('ai-ready', ready.has(card.id.replace(/^q-/, '')));
     }
     for (const input of document.querySelectorAll('#detail .question input, #detail .question textarea, #detail .question button, #detail .legacy textarea')) {
       if (locked && !input.hasAttribute('data-ai-disabled')) {
@@ -761,18 +824,24 @@ window.HomeworkAI = (() => {
       latest.answers ??= {};
       drafts.set(key, latest);
       saveState.set(key, {state: 'saved', at: latest.updated_at});
-      const filledIds = job.result?.filled || [], templateIds = job.result?.templates || [];
+      const already = live.key === key ? live.ids : new Set();
+      const filledIds = (job.result?.filled || []).filter(id => !already.has(String(id))), templateIds = job.result?.templates || [];
       if (filledIds.length || templateIds.length) {
         S.aiHintKeys.set(key, {filled: new Set(filledIds.map(String)), templates: new Set(templateIds.map(String)), at: Date.now()});
       }
-      if (S.key === key) renderDetail(record(), latest, true);
+      if (S.key === key) { renderDetail(record(), latest, true); litDots(filledIds.map(String)); }
       await load();
     } catch (e) { toast('答案刷新失败：' + e.message, 'error'); return; }
-    finally { settling.delete(key); lockInputs(record()); }
-    if (job.result?.error) { toast(job.message, 'error'); return; }
+    finally { live = {key: null, ids: new Set(), fetching: false}; settling.delete(key); lockInputs(record()); }
+    const usage = job.result?.usage || job.ai_usage;
+    if (job.result?.error) { toast(job.message, 'error', {title: job.message, detail: usage?.requests ? usageText(usage) : ''}); return; }
     const skipped = job.result?.skipped || [];
     const filled = job.result?.filled || [], templates = job.result?.templates || [];
-    if (!skipped.length) { toast(templates.length ? job.message + '，模板在简答题下方' : job.message, 'ok'); return; }
+    // 结果和用量在灵动岛停留 15 秒，之后回到剩余时间。
+    const doneTitle = templates.length ? job.message + '，模板在简答题下方' : job.message;
+    toast(doneTitle, skipped.length ? 'warn' : 'ok', {title: doneTitle, detail: usageText(usage), duration: 15000,
+      panel: () => usagePanel(usage, filled.length, skipped.length), open: true, panelWidth: 400});
+    if (!skipped.length) return;
     const dialog = $('#ai-result-dialog'), body = $('#ai-result-body');
     body.replaceChildren(closeButton(dialog), el('div', 'sheet-eyebrow', 'AI 作答'));
     const title = el('h2', 'sheet-title', '作答结果'); title.id = 'ai-result-title';
@@ -801,7 +870,68 @@ window.HomeworkAI = (() => {
   });
   $('#ai-settings-button').onclick = () => { closeAccountMenu(); openSettings(); };
   api('/api/ai/settings').then(value => { config = value; updateLabel(); if (record()) renderDock(record()); }).catch(() => {});
+  function litDots(ids) {
+    ids.forEach((id, i) => {
+      const dot = document.getElementById('qd-' + id);
+      if (!dot || REDUCED_MOTION()) return;
+      dot.animate([
+        {transform: 'scale(1)', boxShadow: '0 0 0 0 rgba(201,100,66,0)'},
+        {transform: 'scale(1.22)', boxShadow: '0 0 0 6px rgba(201,100,66,.28)', offset: .35},
+        {transform: 'scale(1)', boxShadow: '0 0 0 0 rgba(201,100,66,0)'},
+      ], {duration: 720, delay: i * 90, easing: 'cubic-bezier(.2,.8,.2,1)'});
+    });
+  }
+  async function liveFill(job) {
+    const key = canonicalKey(job.key);
+    if (live.key !== key) live = {key, ids: new Set(), fetching: false};
+    const fresh = (job.ai_filled || []).map(String).filter(id => !live.ids.has(id));
+    if (!fresh.length || live.fetching) return;
+    live.fetching = true;
+    try {
+      const latest = await api('/api/draft?key=' + encodeURIComponent(key));
+      latest.answers ??= {};
+      drafts.set(key, latest);
+      saveState.set(key, {state: 'saved', at: latest.updated_at});
+      fresh.forEach(id => live.ids.add(id));
+      S.aiHintKeys.set(key, {filled: new Set(fresh), templates: new Set(), at: Date.now()});
+      if (S.key === key && record()) {
+        renderDetail(record(), latest, true);
+        litDots(fresh);
+      }
+      renderList();
+    } catch {
+      // 下一次轮询会再取
+    } finally {
+      live.fetching = false;
+    }
+  }
+  function usagePanel(usage, filled, skipped) {
+    const box = el('div');
+    const tiles = el('div', 'island-tiles');
+    const n = v => Number(v || 0).toLocaleString('zh-CN');
+    const tile = (label, value) => { const t = el('div', 'island-tile'); t.append(el('small', '', label), el('b', '', value)); tiles.append(t); };
+    tile('输入 tokens', n(usage?.input));
+    tile('输出 tokens', n(usage?.output));
+    const cost = usage?.cost, called = !!usage?.requests;
+    const money = v => (usage.currency === 'CNY' ? '¥' : '$') + (v < 0.01 ? v.toFixed(4) : v.toFixed(2));
+    // 自定义接口不显示费用；四家官方模型按内置的官方价目估算
+    if (!usage?.custom) tile('费用', !called ? (usage?.currency === 'CNY' ? '¥0' : '$0') : cost == null ? '未收录该模型' : money(cost));
+    if (skipped) tile('跳过', `${skipped} 题`);
+    box.append(tiles);
+    let foot = !called ? '全部来自本机缓存，未调用 AI' : `共 ${usage.requests} 次请求`;
+    if (called && usage.cached) foot += ` · 其中 ${n(usage.cached)} tokens 命中缓存`;
+    if (called && !usage.custom) foot += cost == null ? ' · 官方价目里没有这个模型' : ` · 按 ${usage.price_source} 官方价格估算`;
+    box.append(el('div', 'island-count-sub', foot));
+    return box;
+  }
+  function usageText(usage) {
+    if (!usage) return '';
+    if (!usage.requests) return '全部来自本机缓存，未消耗 token';
+    const n = v => Number(v || 0).toLocaleString('zh-CN');
+    return `用量：输入 ${n(usage.input)} · 输出 ${n(usage.output)} tokens` + (usage.requests > 1 ? `（${usage.requests} 次请求）` : '');
+  }
   function jobChanged(previous, next) {
+    if (next.busy && next.action === 'ai' && next.key) liveFill(next);
     if (previous.busy && previous.action === 'ai' && !next.busy && next.action === 'ai') settling.add(canonicalKey(next.key));
     if (previous.busy !== next.busy && settingsDialog.open && config) renderSettings();
   }

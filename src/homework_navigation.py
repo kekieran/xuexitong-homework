@@ -353,7 +353,7 @@ def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
         if not actual.intersection(identities(record)):
             aliases = _redirect_aliases(record, entry, final, markup)
             if not aliases:
-                raise ValueError('网页作业标识与目标不一致，已停止读取')
+                raise ValueError(IDENTITY_MISMATCH)
             record['identities'] = sorted(identities(record) | aliases)
         _update_verified_title(record, markup)
         record['identities'] = sorted(identities(record) | actual)
@@ -383,6 +383,13 @@ def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
     raise ValueError('作业入口跳转次数过多，已停止读取')
 
 
+IDENTITY_MISMATCH = '网页作业标识与目标不一致，已停止读取'
+LIST_ENTRY_ERRORS = frozenset((
+    '课程列表没有唯一可验证的作业入口',
+    '课程列表中无法唯一定位目标作业，未读取其他作业',
+))
+
+
 def resolve_work_page(context, record, fetch_html):
     """Return (markup, final_url) for this record only; fail closed on ambiguity.
 
@@ -401,7 +408,16 @@ def resolve_work_page(context, record, fetch_html):
     except (ValueError, RuntimeError, OSError) as exc:
         if ordered[0] == urls[0] or str(exc) == '作业登录或平台地址校验未通过' or urls[0] in seen:
             raise
-        return _walk_work_entry(context, record, fetch_html, urls[0], urls, seen)
+        try:
+            return _walk_work_entry(context, record, fetch_html, urls[0], urls, seen)
+        except NotInClassError:
+            raise
+        except (ValueError, RuntimeError, OSError) as second:
+            # The fallback only reached the generic course list; the direct
+            # work page's own failure says more about this assignment.
+            if str(second) in LIST_ENTRY_ERRORS:
+                raise exc from None
+            raise
 
 
 _STATUS_ONLY_RE = re.compile(r'^(?:未交|未提交|已交|已提交|已完成|待批阅|已批阅|已过期|未开始|待作答)$')

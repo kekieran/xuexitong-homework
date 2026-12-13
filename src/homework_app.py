@@ -44,6 +44,8 @@ STATIC_ASSETS = {
     "/ui.css": ("ui.css", "text/css"),
     "/workspace.js": ("workspace.js", "text/javascript"),
     "/ai.js": ("ai.js", "text/javascript"),
+    "/island.js": ("island.js", "text/javascript"),
+    "/icons/app.svg": ("icons/app.svg", "image/svg+xml"),  # window icon
 }
 TOKEN = secrets.token_urlsafe(32)
 COOKIE = "homework_session"
@@ -377,7 +379,7 @@ def start_job(action, key=None, credentials=None):
     with JOB_LOCK:
         if JOB["busy"]:
             return False
-        JOB.update(busy=True, action=action, key=key, message="正在处理…", result=None)
+        JOB.update(busy=True, action=action, key=key, message="正在处理…", result=None, ai_filled=[], ai_usage=None)
     def run():
         preserve_prev_auth = False
         try:
@@ -436,7 +438,11 @@ def start_job(action, key=None, credentials=None):
                 import homework_fill
                 result = (homework_fill.fill_assignment if action == "fill" else homework_fill.open_assignment)(key)
             elif action == 'ai':
-                result = homework_ai.solve(key, progress=progress)
+                def ai_live(filled, usage):
+                    with JOB_LOCK:
+                        JOB.update(ai_filled=list(filled), ai_usage=dict(usage))
+                result = homework_ai.solve(key, progress=progress, live=ai_live,
+                                           scope=(credentials or {}).get('scope', 'all'))
             elif action == 'ai-test':
                 result = homework_ai.test_connection()
             else:
@@ -770,6 +776,11 @@ class Handler(BaseHTTPRequestHandler):
                         credentials['alias'] = raw_alias
                 if key:
                     assignment(key)
+                if action == 'ai':
+                    scope = payload.get('scope', 'all')
+                    if scope not in ('all', 'objective'):
+                        raise ValueError('作答范围不正确')
+                    credentials = {'scope': scope}
                 if action in ("open", "fill", "ai") and not key:
                     raise ValueError("请先选择作业")
                 self.send(202, job_snapshot()) if start_job(action, key, credentials) else self.send(409, {"error": "当前操作尚未完成，请稍候"})
