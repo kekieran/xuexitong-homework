@@ -364,10 +364,10 @@ def set_auth(value):
                     unreachable=list(value.get('unreachable') or []))
     MAINTENANCE.set()
 
-def job_snapshot():
+def job_snapshot(auth=None):
     with JOB_LOCK:
         job = dict(JOB)
-    job['auth'] = auth_snapshot()
+    job['auth'] = auth if auth is not None else auth_snapshot()
     job['reminder'] = reminder_snapshot()
     return job
 
@@ -816,7 +816,11 @@ class Handler(BaseHTTPRequestHandler):
                     credentials = {'scope': scope}
                 if action in ("open", "fill", "ai") and not key:
                     raise ValueError("请先选择作业")
-                self.send(202, job_snapshot()) if start_job(action, key, credentials) else self.send(409, {"error": "当前操作尚未完成，请稍候"})
+                # Read auth before the job thread starts: a first login on a new
+                # machine creates an account and holds the accounts lock while it
+                # closes the old browser, which would stall this reply.
+                auth_before = auth_snapshot()
+                self.send(202, job_snapshot(auth=auth_before)) if start_job(action, key, credentials) else self.send(409, {"error": "当前操作尚未完成，请稍候"})
             elif url.path == "/api/submission-check":
                 key = canonical_key(payload.get("key"))
                 if not key:

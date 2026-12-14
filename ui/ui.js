@@ -60,7 +60,7 @@ const OUTCOME_MS = 4500, FRESH_MS = 4200;
 const REDUCED_MOTION = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 const drafts = new Map(), dirty = new Map(), timers = new Map(), saving = new Map(), saveState = new Map();
 const draftChanges = new Map();
-let loginPhase = 'form', loginError = '', loginAddMode = false;
+let loginPhase = 'form', loginError = '', loginAddMode = false, loginOptimistic = false;
 let loginView = 'form', loginTarget = null, loginFromList = false, loginAliasDraft = '';
 let fillPhase = 'check', fillResult = null;
 let accountMenuOpen = false;
@@ -4176,11 +4176,35 @@ function renderM3FormPane(pane, opts = {}) {
     actions.classList.add('morphing');
     submit.classList.add('morphb');
     submit.replaceChildren(icon('loader'));
+    let settled = false;
     const req = startAction('login', null, {username, password, alias, saved: reuseSaved, add_account: loginAddMode});
+    req.finally(() => { settled = true; });
     setTimeout(() => inner.classList.add('out'), 160);
     setTimeout(async () => {
+      // Show the login orb as soon as the form has faded out, even if the
+      // server is still answering (first login on a new machine can take a
+      // few seconds), so the dialog never sits empty.
+      if (!settled && loginPhase === 'form') {
+        loginOptimistic = true;
+        loginPhase = 'running';
+        renderLogin();
+      }
       const ok = await req;
-      if (ok) { if (loginPhase === 'form') { loginPhase = 'running'; renderLogin(); } }
+      const wasOptimistic = loginOptimistic;
+      loginOptimistic = false;
+      if (ok) { if (loginPhase === 'form' || loginPhase === 'running') { loginPhase = 'running'; renderLogin(); } }
+      else if (wasOptimistic) {
+        if (loginPhase === 'running') {
+          loginPhase = 'form';
+          loginView = 'form';
+          renderLogin({rebuildForm: true});
+          const acc = $('#login-account');
+          if (acc) acc.value = username;
+          const aliasEl = $('#login-alias');
+          if (aliasEl && alias) aliasEl.value = alias;
+          $('#login-password')?.focus({preventScroll: true});
+        }
+      }
       else {
         inner.classList.remove('out');
         if (backBtn) backBtn.disabled = false;
@@ -4263,7 +4287,7 @@ function buildLoginOrb(titleText = '正在登录作业通') {
 function renderLogin(opts = {}) {
   const body = $('#login-body'), dialog = $('#login-dialog');
   dialog.classList.remove('a4-to-circle');
-  if (loginPhase === 'running' && !(S.job.busy && S.job.action === 'login')) return;
+  if (loginPhase === 'running' && !loginOptimistic && !(S.job.busy && S.job.action === 'login')) return;
   const savedAccount = loginAddMode ? '' : (loginTarget?.username || S.auth?.credentials?.username || '');
   const account = $('#login-account')?.value ?? savedAccount;
   const a = S.auth || {};
