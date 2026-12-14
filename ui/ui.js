@@ -1660,9 +1660,14 @@ function visibleUpdateWarnings() {
       warningDismissal = value && Array.isArray(value.warnings) ? value : null;
     } catch { warningDismissal = null; }
   }
-  const warnings = (S.warnings || []).map(String);
+  // 单份作业因网络抖动没读到（断连、超时）不算问题：已有内容保留，下次刷新自动重试，不进灵动岛。
+  const warnings = (S.warnings || []).map(String).filter(w => !isTransientReadWarning(w));
   if (warningDismissal?.update !== (S.lastCheck || S.lastSuccess || '')) return warnings;
   return warnings.filter(w => !warningDismissal.warnings.includes(w));
+}
+const TRANSIENT_NETWORK = /连接失败，请检查网络|读取超时|UNEXPECTED_EOF|EOF occurred|Connection reset|ConnectionReset|RemoteDisconnected|Connection aborted|WinError 1005[34]|连接被中断|timed out/i;
+function isTransientReadWarning(w) {
+  return /【[^【】]+】$/.test(w) && TRANSIENT_NETWORK.test(w);
 }
 function dismissUpdateWarnings() {
   warningDismissal = {update: S.lastCheck || S.lastSuccess || '', warnings: (S.warnings || []).map(String)};
@@ -1839,7 +1844,7 @@ function recordIssueItems() {
       }});
     }
   }
-  if (r.content_error) {
+  if (r.content_error && !(TRANSIENT_NETWORK.test(r.content_error) && r.questions?.length)) {
     const login = /需要重新登录|LOGIN_REQUIRED/.test(r.content_error);
     if (!(login && r.auth_platform && S.auth?.sites?.[r.auth_platform])) {
       items.push({key: 'rec-error', sig: [r.key, r.content_error, r.auth_platform, S.job.busy, S.online].join('|'), build: () => login

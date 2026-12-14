@@ -12,6 +12,7 @@ import hashlib
 import html
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -393,7 +394,8 @@ def _get(context, origin, endpoint, params):
     label = ENDPOINT_LABELS.get(endpoint, '作业')
     response = None
     try:
-        for attempt in range(2):
+        attempts = 3
+        for attempt in range(attempts):
             try:
                 response = context.request.get(url, params=params, timeout=18000, max_redirects=0,
                     headers={'Referer': origin + '/lab/', 'X-Requested-With': 'XMLHttpRequest', 'server': 'true'})
@@ -401,9 +403,13 @@ def _get(context, origin, endpoint, params):
             except Exception as exc:
                 # Request exceptions can contain cookies and signed URLs. Never
                 # expose them: classify by type and a fixed marker only.
-                if _is_timeout(exc):
-                    if attempt == 0:
-                        continue  # read-only GET: one retry for a slow server
+                timed_out = _is_timeout(exc)
+                if attempt < attempts - 1:
+                    # Read-only GET: dropped connections (several reads share
+                    # one pool) and slow servers are retried after a short pause.
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
+                if timed_out:
                     raise RuntimeError(f'实验报告{label}读取超时，学习通响应较慢，请稍后再刷新') from None
                 raise RuntimeError(f'实验报告{label}连接失败，请检查网络后再刷新') from None
         if response.status in (401, 403) or 300 <= response.status < 400:

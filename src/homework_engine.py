@@ -991,6 +991,15 @@ def _handle_read_error(state, record, key, exc, verified_sites, stats):
         except Exception:
             pass
     reason = safe_error(exc)
+    if is_transient_network_error(reason):
+        # A dropped connection or slow server says nothing about the
+        # assignment itself: keep what was read before, retry next refresh,
+        # and keep it out of the island's failure summary.
+        if not record.get('questions'):
+            record['content_error'] = reason
+        elif is_transient_network_error(record.get('content_error')):
+            record.pop('content_error', None)
+        return
     if 'LOGIN_REQUIRED' in reason:
         reason = '该课程的平台需要重新登录'
     elif reason in LIST_ENTRY_ERRORS and _is_overdue_pending(record):
@@ -998,6 +1007,15 @@ def _handle_read_error(state, record, key, exc, verified_sites, stats):
     record['content_error'] = reason
     _note_read_failure(record, reason)
     stats['warnings'].append(read_warning(record, reason))
+
+
+TRANSIENT_NETWORK_ERROR = re.compile(
+    r'连接失败，请检查网络|读取超时|UNEXPECTED_EOF|EOF occurred|Connection reset|ConnectionReset'
+    r'|RemoteDisconnected|Connection aborted|WinError 1005[34]|连接被中断|timed out', re.I)
+
+
+def is_transient_network_error(reason):
+    return bool(TRANSIENT_NETWORK_ERROR.search(str(reason or '')))
 
 
 OVERDUE_UNVERIFIABLE = '已过截止时间，课程作业列表里找不到这份作业的可用入口，暂时无法核实是否已提交，请在学习通原网页确认'
