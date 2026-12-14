@@ -2166,22 +2166,6 @@ def _build_degradation_card(record, tried_paths, screenshot_url=''):
     }
 
 
-def _read_question_asset_bytes(src):
-    if not isinstance(src, str) or not src.startswith('/assets/'):
-        return None
-    name = src.removeprefix('/assets/').split('?', 1)[0]
-    if not name or '/' in name or '\\' in name or '..' in name:
-        return None
-    assets_root = (CONTENT_DIR / 'assets').resolve()
-    candidate = (assets_root / name).resolve()
-    if candidate.parent != assets_root or not candidate.is_file():
-        return None
-    try:
-        return candidate.read_bytes()
-    except OSError:
-        return None
-
-
 def _cache_record_docs(context, attachments):
     if not attachments or not hasattr(context, 'request'):
         return []

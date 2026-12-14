@@ -1,7 +1,6 @@
 """Lightweight, proxy-independent concurrent HTTP(S) cookie session for homework sync."""
 from __future__ import annotations
 
-import email.message
 import gzip
 import http.client
 import http.cookiejar
@@ -198,32 +197,26 @@ _DEFAULT_HTTP_CONNECTION = http.client.HTTPConnection
 _DEFAULT_HTTPS_CONNECTION = http.client.HTTPSConnection
 
 
-class _FastHTTPConnection(http.client.HTTPConnection):
+class _FastConnectMixin:
+    """Connect (and TLS handshake) within _CONNECT_TIMEOUT_SEC, then read with the full timeout."""
+
+    def connect(self):
+        full_timeout = self.timeout
+        self.timeout = min(float(full_timeout or _CONNECT_TIMEOUT_SEC), _CONNECT_TIMEOUT_SEC)
+        try:
+            super().connect()
+        finally:
+            self.timeout = full_timeout
+        if getattr(self, 'sock', None) is not None and full_timeout:
+            self.sock.settimeout(full_timeout)
+
+
+class _FastHTTPConnection(_FastConnectMixin, http.client.HTTPConnection):
     """HTTPConnection with fast connect timeout and full read timeout."""
 
-    def connect(self):
-        full_timeout = self.timeout
-        self.timeout = min(float(full_timeout or _CONNECT_TIMEOUT_SEC), _CONNECT_TIMEOUT_SEC)
-        try:
-            super().connect()
-        finally:
-            self.timeout = full_timeout
-        if getattr(self, 'sock', None) is not None and full_timeout:
-            self.sock.settimeout(full_timeout)
 
-
-class _FastHTTPSConnection(http.client.HTTPSConnection):
+class _FastHTTPSConnection(_FastConnectMixin, http.client.HTTPSConnection):
     """HTTPSConnection with fast connect/handshake timeout and full read timeout."""
-
-    def connect(self):
-        full_timeout = self.timeout
-        self.timeout = min(float(full_timeout or _CONNECT_TIMEOUT_SEC), _CONNECT_TIMEOUT_SEC)
-        try:
-            super().connect()
-        finally:
-            self.timeout = full_timeout
-        if getattr(self, 'sock', None) is not None and full_timeout:
-            self.sock.settimeout(full_timeout)
 
 
 class _RequestNamespace:

@@ -2108,7 +2108,8 @@ function renderStatus(force = false) {
   renderBanners();
   renderIdle();
   const r = record();
-  if (r) renderContentWarning(r);
+  // 当前作业的读取失败、退回原因、小组状态等提示已移到灵动岛：这里让岛按最新的作业数据再刷新一次。
+  if (r) renderBanners();
   window.HomeworkAI?.lockInputs(r);
   if (r && drafts.has(r.key)) { renderDock(r); renderReading(r); }
   else if (!S.key) renderWelcome();
@@ -2137,13 +2138,6 @@ function callout(tone, iconName, title, text, action) {
   c.append(ic, main);
   if (action) c.append(action);
   return c;
-}
-function dateBadge(r) {
-  const box = el('span', 'up-date'), d = parseDate(r.deadline);
-  if (!d) { box.append(el('b', '', '—'), el('small', '', '不限')); return box; }
-  const label = dayLabel(d);
-  box.append(el('b', '', String(d.getDate())), el('small', '', ['今天', '明天', '后天'].includes(label) ? label : (d.getMonth() + 1) + '月'));
-  return box;
 }
 function renderWelcome() {
   const dock = $('#dock');
@@ -2492,22 +2486,6 @@ function staggerView(root, on) {
     n.style.setProperty('--si', String(i));
   });
 }
-function snapshotListOut(dir) {
-  if (REDUCED_MOTION()) return;
-  document.querySelectorAll('.list-ghost-host').forEach(n => n.remove());
-  const list = $('#assignment-list');
-  if (!list || !list.children.length) return;
-  const r = list.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return;
-  const ghost = list.cloneNode(true);
-  ghost.classList.add('list-ghost', dir > 0 ? 'tab-out-left' : 'tab-out-right');
-  const host = mountGhost(ghost, {
-    left: r.left, top: r.top, width: r.width, height: r.height,
-    z: 36, bg: 'transparent', radius: '0', cls: 'list-ghost-host'
-  });
-  ghost.scrollTop = list.scrollTop;
-  setTimeout(() => host.remove(), 240);
-}
 function openSheet(dialog) {
   if (!dialog) return;
   dialog.classList.remove('closing');
@@ -2615,13 +2593,6 @@ function notice(tone, iconName, title, lines = [], actions = []) {
   }
   n.append(body);
   return n;
-}
-function rereadButton(r) {
-  return Object.assign(btn('重新读取题目', 'btn-sm', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online});
-}
-// 当前作业的读取失败、退回原因、小组状态等提示已移到灵动岛：这里只负责让岛按最新的作业数据刷新。
-function renderContentWarning() {
-  renderBanners();
 }
 function renderDetail(r, draft, keep = false) {
   if (!r) return;
@@ -2833,7 +2804,7 @@ function renderDetail(r, draft, keep = false) {
   detail.replaceChildren(col);
   if (entering) staggerView(col, true);
   if (S.reread.key === r.key && !S.reread.on && Date.now() - S.reread.endAt < 800) playRereadIn();
-  renderContentWarning(r);
+  renderBanners();  // 当前作业的读取失败等提示由灵动岛显示，按新作业刷新一次
   S.printed = fingerprint(r);
   $('#crumb').textContent = `${GROUPS[r.group]} · ${r.course || '未命名课程'}`;
   renderDock(r);

@@ -605,12 +605,6 @@ def _office_form_schema(context, edit_url, *, origin=''):
     return None
 
 
-def _office_form_config(context, edit_url, *, origin=''):
-    """Backward-compatible wrapper returning formConfig / formData list."""
-    schema = _office_form_schema(context, edit_url, origin=origin)
-    return schema.get('items') if isinstance(schema, dict) else None
-
-
 def _parse_field_config_fallback(raw_fields):
     """Parse getFormFieldsByReportId.fieldConfig JSON string as fallback."""
     if not isinstance(raw_fields, dict):

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import html
 import re
 import threading
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import homework_dom as dom
 import homework_http as http_pool
@@ -38,14 +38,6 @@ _DATE_RE = re.compile(r'(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?')
 
 def is_valid_course_name(name) -> bool:
     return shared.collapse_whitespace(name) not in _INVALID_COURSE_NAMES
-
-
-def _norm_date_str(year: str, month: str, day: str) -> str:
-    try:
-        dt = datetime(int(year), int(month), int(day))
-        return dt.strftime('%Y-%m-%d')
-    except ValueError:
-        return ''
 
 
 def _parse_date(value) -> datetime | None:
