@@ -30,6 +30,8 @@ def question_complete(question, answer):
         return bool(answer.get('files'))
     if kind == 'essay':
         return has_value(value) or bool(answer.get('files'))
+    if kind == 'table':
+        return isinstance(value, list) and any(has_value(row) for row in value)
     return False
 
 
@@ -47,7 +49,7 @@ def answer_progress(record, draft):
             needs_review += 1
         elif question_complete(question, answer):
             answered += 1
-        elif question.get('type') not in ('single', 'multiple', 'judgment', 'blank', 'upload', 'essay'):
+        elif question.get('type') not in ('single', 'multiple', 'judgment', 'blank', 'upload', 'essay', 'table'):
             needs_review += 1
     any_saved = any(has_value(a.get('value')) or a.get('files') for a in answers.values()) or has_value(draft.get('legacy_text'))
     total = len(questions)

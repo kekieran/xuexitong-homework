@@ -412,11 +412,18 @@ def parse_questions(markup, base_url='', asset=None):
         has_file_input = any(x.tag == 'input' and x.attrs.get('type', '').lower() == 'file' for x in n.all())
         if kind == 'unsupported' and has_file_input:
             kind = 'upload'
+        if kind == 'unsupported' and not options:
+            label_or_text = f'{type_text} {text}'
+            if (any(tok in base_url for tok in ('/exam-ans/', '/exam/phone/', '/mooc2/exam/'))
+                    or any(tok in label_or_text for tok in ('其它', '其他', '论文', '论述'))
+                    or re.search(r'(?:论文|论述|写作|字数|电子版|PDF|附件提交)', text, re.I)):
+                kind = 'essay'
         if kind in {'single', 'multiple'} and not options:
             kind = 'unsupported'
         fingerprint = [qid, code or kind, _content_fingerprint(stem, base_url), [(o['value'], o.pop('_fingerprint', o['text'])) for o in options], blank_names]
         signature = hashlib.sha256(json.dumps(fingerprint, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()[:24]
-        item = {'id': qid, 'type': kind, 'type_code': code, 'label': TYPE_LABELS[kind], 'text': text,
+        type_label = '论文题' if (kind == 'essay' and '论文' in f'{type_text} {text}') else TYPE_LABELS[kind]
+        item = {'id': qid, 'type': kind, 'type_code': code, 'label': type_label, 'text': text,
                 'html': safe_html(stem, base_url, asset), 'options': options, 'blank_names': blank_names,
                 'blank_count': len(blank_names) or (1 if kind == 'blank' else 0), 'signature': signature}
         if sub_questions:
@@ -555,27 +562,57 @@ def is_login(markup, url):
     root = parse(markup)
     return any(n.attrs.get('type') == 'password' for n in root.all('input'))
 
+def _with_cp_prefix(path: str, markup: str, base: str) -> str:
+    clean = path.replace('&amp;', '&').strip()
+    if clean.startswith(('http://', 'https://')):
+        return clean
+    if clean.startswith('/work/') or clean.startswith('/exam/'):
+        cp_match = re.search(r"""_CP_\s*=\s*['"]([^'"]+)['"]""", markup)
+        if cp_match:
+            cp = cp_match.group(1).rstrip('/')
+            if cp and not clean.startswith(cp + '/'):
+                clean = cp + clean
+    return urljoin(base, clean)
+
+
 def phone_entry(markup, base):
     match = re.search(r"['\"]((?:/mooc-ans)?/work/phone/doHomeWork\?[^'\"]+)", markup)
-    return urljoin(base, html.unescape(match.group(1))) if match else None
+    return _with_cp_prefix(match.group(1), markup, base) if match else None
+
+
+def phone_view_entry(markup, base):
+    """Extract read-only view link (`selectWorkQuestionYiPiYue`) from mobile `task-work`."""
+    match = re.search(r"['\"]((?:/mooc-ans)?/work/phone/selectWorkQuestionYiPiYue\?[^'\"]+)", markup)
+    if not match or '+' in match.group(1):
+        return None
+    resolved = _with_cp_prefix(match.group(1), markup, base)
+    return resolved if url_identity(resolved) else None
 
 
 def phone_report_detail(markup, base):
     """Extract the read-only `isReport=false` detail link from mobile `作业报告` pages."""
     match = re.search(
-        r"""['"]((?:/mooc-ans)?/work/(?:phone/)?selectWorkQuestionYiPiYue\?[^'"]*isReport=false[^'"]*)['"]""",
+        r"""['"]((?:/mooc-ans)?/work/(?:phone/)?selectWorkQuestionYiPiYue\?[^'"\r\n]*isReport=false[^'"\r\n]*)['"]""",
         markup,
     )
-    if not match:
-        return None
-    # Script string literals contain raw query params such as `&times=`, which
-    # html.unescape would corrupt into the multiplication sign (`×=`).
-    candidate = match.group(1).replace('&amp;', '&')
-    if candidate.endswith('times='):
-        times_val = str(fields(parse(markup)).get('times') or '0')
-        if times_val.isdigit():
-            candidate += times_val
-    return urljoin(base, candidate)
+    if match and '+' not in match.group(1):
+        candidate = match.group(1).replace('&amp;', '&')
+        if candidate.endswith('times='):
+            times_val = str(fields(parse(markup)).get('times') or '0')
+            if times_val.isdigit():
+                candidate += times_val
+        resolved = _with_cp_prefix(candidate, markup, base)
+        if url_identity(resolved):
+            return resolved
+    # Mobile 作业报告 pages sometimes assemble the redirect via JS string concatenation
+    # (leaving `?courseId=` literal). Fall back to appending `isReport=false` on the current URL.
+    if base and '/selectworkquestionyipiyue' in urlsplit(base).path.lower() and url_identity(base):
+        if 'isReport=' in markup or '作业报告' in markup:
+            sep = '&' if '?' in base else '?'
+            if re.search(r'([?&])isReport=[^&]*', base):
+                return re.sub(r'([?&])isReport=[^&]*', r'\1isReport=false', base)
+            return f'{base}{sep}isReport=false'
+    return None
 
 def explicit_status(text):
     """Map a course-list row's own wording onto the canonical status.
@@ -585,9 +622,9 @@ def explicit_status(text):
     navigation matches the school row's 待做. Unifying them changes edge-case
     verdicts, so keep them in step deliberately rather than by accident.
     """
-    if re.search(r'未交|未提交|未完成|未作答|待完成', text):
+    if re.search(r'未交|未提交|未完成|未作答|待完成|待做', text):
         return 'pending'
-    if re.search(r'已提交|已交|已完成|待批阅|已批阅|已作答', text):
+    if re.search(r'已提交|已交|已完成|待批阅|已批阅|已作答|交卷成功', text):
         return 'submitted'
     if re.search(r'未开始|尚未开放|未开放', text):
         return 'not_started'

@@ -170,7 +170,10 @@ def time_fields(text, reference=None):
         return standard_time(m.group(1), reference) if m else None
     start, end = pick('开始时间|发布时间'), pick('截止时间|结束时间|截止日期')
     date_pattern = r'(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?'
-    interval = re.search(r'作答时间\s*[：:]\s*(' + date_pattern + r')\s*(?:至|~|～|—|到)\s*(' + date_pattern + ')', text)
+    interval = re.search(
+        r'(?:作答时间|考试时间)\s*[：:|]?\s*(' + date_pattern + r')\s*(?:至|~|～|—|-|到)\s*(' + date_pattern + ')',
+        text,
+    )
     if interval:
         start = standard_time(interval.group(1), reference)
         end = standard_time(interval.group(2), start or reference)
@@ -195,6 +198,8 @@ def load_state():
         r.setdefault('identities', dom.url_identity(r.get('work_url')))
         r.setdefault('entry_url', r.get('work_url'))
         r.setdefault('deadline_kind', 'known' if parse_datetime(r.get('deadline')) else 'unknown')
+        if r.get('source_kind') == 'exam' and r.get('readonly'):
+            r.pop('readonly', None)
         if not isinstance(r.get('questions'), list):
             r['questions'] = []
         if r.get('content_version') != CONTENT_VERSION:
@@ -789,6 +794,10 @@ def open_context(playwright, headless=True):
 def close_context(context):
     global CONNECTED_BROWSER
     if getattr(context, 'is_fast_http_context', False) is True:
+        if getattr(context, '_is_shared_pool', False):
+            if hasattr(context, 'flush_cookies'):
+                context.flush_cookies()
+            return
         context.close()
         return
     owner = BACKGROUND_CONTEXTS.pop(id(context), None)
@@ -824,6 +833,12 @@ def request(context, url, **kwargs):
             time.sleep(0.5)
         except Exception as exc:
             lab.dispose_response(response)
+            msg = str(exc)
+            m_st = re.search(r'服务器返回 HTTP (\d{3})', msg)
+            if m_st:
+                code = int(m_st.group(1))
+                if 400 <= code < 500 and code not in (408, 429):
+                    raise RuntimeError(safe_error(exc)) from None
             if attempt:
                 raise RuntimeError(safe_error(exc)) from None
             time.sleep(0.5)
@@ -1117,7 +1132,6 @@ def collect_notices(context, state, stats, *, _sink=None):
                     'list_checked_at': now_iso()}
             if is_exam_notice:
                 item['source_kind'] = 'exam'
-                item['readonly'] = True
             existing = match_record(state['assignments'], item)
             if not existing and is_stale_old_row(item):
                 continue
@@ -1724,7 +1738,8 @@ def collect_exams(context, state, stats, *, only=None, _snapshot=None, _sink=Non
 
     def _fetch_one(item):
         (host, cid, clazz), course_name = item
-        exam_url = f'https://{host}/mooc-ans/exam/phone/task-list?courseId={cid}&classId={clazz}'
+        prefix = '/mooc-ans' if (host == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(host)) else '/exam-ans'
+        exam_url = f'https://{host}{prefix}/exam/phone/task-list?courseId={cid}&classId={clazz}'
         try:
             markup, base = fetch_html(context, exam_url)
             return (host, cid, clazz), course_name, markup, base, None
@@ -1762,7 +1777,6 @@ def collect_exams(context, state, stats, *, only=None, _snapshot=None, _sink=Non
             start, deadline = time_fields(row_text)
             candidate = {
                 'source_kind': 'exam',
-                'readonly': True,
                 'course': course_name,
                 'title': title,
                 'status': status,
@@ -1782,6 +1796,11 @@ def collect_exams(context, state, stats, *, only=None, _snapshot=None, _sink=Non
                 merge_record(state['assignments'], candidate)
 
 
+_UNSUPPORTED_PBL_HOSTS: dict[str, float] = {}
+_PBL_HOSTS_LOCK = threading.Lock()
+_PBL_UNSUPPORTED_TTL_SEC = 3600.0
+
+
 def collect_course_activities(context, state, stats, *, only=None, _snapshot=None, _sink=None):
     """Scan PBL tasks (/page/renwuNew/stuRenwuList) and active course activities (filtering noise)."""
     records_view = _snapshot if _snapshot is not None else state['assignments']
@@ -1796,15 +1815,51 @@ def collect_course_activities(context, state, stats, *, only=None, _snapshot=Non
         try:
             res = fetch_html(context, url)
             return key_tuple, course_name, kind, url, res
-        except Exception:
-            return key_tuple, course_name, kind, url, ('', url)
+        except Exception as exc:
+            return key_tuple, course_name, kind, url, ('', url, str(exc))
+
+    use_pbl_probe = (fetch_html is _DEFAULT_FETCH_HTML)
+    pre_pbl_results = {}
+    unsupported_hosts = set()
+    if use_pbl_probe:
+        now_mono = time.monotonic()
+        with _PBL_HOSTS_LOCK:
+            for h, exp in list(_UNSUPPORTED_PBL_HOSTS.items()):
+                if exp <= now_mono:
+                    _UNSUPPORTED_PBL_HOSTS.pop(h, None)
+                else:
+                    unsupported_hosts.add(h)
+        probe_tasks = []
+        seen_hosts = set()
+        for (host, cid, clazz), course_name in items:
+            if host in unsupported_hosts or host in seen_hosts:
+                continue
+            seen_hosts.add(host)
+            pbl_url = f'https://{host}/page/renwuNew/stuRenwuList?courseId={cid}&clazzId={clazz}'
+            probe_tasks.append(((host, cid, clazz), course_name, 'pbl', pbl_url))
+        if probe_tasks:
+            if http_pool.supports_concurrency(context) and len(probe_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(probe_tasks))) as ppool:
+                    probe_out = list(ppool.map(_fetch_pair, probe_tasks))
+            else:
+                probe_out = [_fetch_pair(t) for t in probe_tasks]
+            for key_tuple, course_name, kind, url, res in probe_out:
+                host = key_tuple[0]
+                if len(res) == 3 and 'HTTP 404' in str(res[2]):
+                    unsupported_hosts.add(host)
+                    with _PBL_HOSTS_LOCK:
+                        _UNSUPPORTED_PBL_HOSTS[host] = time.monotonic() + _PBL_UNSUPPORTED_TTL_SEC
+                elif len(res) >= 2:
+                    pre_pbl_results[key_tuple] = (url, res[0], res[1])
 
     tasks = []
     for (host, cid, clazz), course_name in items:
-        pbl_url = f'https://{host}/page/renwuNew/stuRenwuList?courseId={cid}&clazzId={clazz}'
+        key_tuple = (host, cid, clazz)
+        if not use_pbl_probe or (host not in unsupported_hosts and key_tuple not in pre_pbl_results):
+            pbl_url = f'https://{host}/page/renwuNew/stuRenwuList?courseId={cid}&clazzId={clazz}'
+            tasks.append((key_tuple, course_name, 'pbl', pbl_url))
         act_url = f'https://mobilelearn.chaoxing.com/widget/pcpick/stu/index?courseId={cid}&jclassId={clazz}'
-        tasks.append(((host, cid, clazz), course_name, 'pbl', pbl_url))
-        tasks.append(((host, cid, clazz), course_name, 'act', act_url))
+        tasks.append((key_tuple, course_name, 'act', act_url))
 
     if http_pool.supports_concurrency(context) and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=min(16, len(tasks))) as pool:
@@ -1813,6 +1868,10 @@ def collect_course_activities(context, state, stats, *, only=None, _snapshot=Non
         raw_results = [_fetch_pair(t) for t in tasks]
 
     grouped = {}
+    for key_tuple, course_name in items:
+        slot = grouped.setdefault(key_tuple, {'name': course_name, 'pbl': ('', '', ''), 'act': ('', '', '')})
+        if key_tuple in pre_pbl_results:
+            slot['pbl'] = pre_pbl_results[key_tuple]
     for key_tuple, course_name, kind, url, res in raw_results:
         slot = grouped.setdefault(key_tuple, {'name': course_name, 'pbl': ('', '', ''), 'act': ('', '', '')})
         slot[kind] = (url, res[0], res[1])
@@ -1985,13 +2044,13 @@ def update_metadata(record, markup, url):
         record['availability'] = 'not_started'
         start_dt = parse_datetime(record.get('start'))
         record['status_label'] = f'未开始 · {start_dt.month:02d}月{start_dt.day:02d}日 {start_dt:%H:%M} 开放' if start_dt else '未开始'
-    elif re.search(r'已过时效|作业已截止|作业已结束|超过截止时间|不在作答时间|本课程已结课|作业不支持作答|已过补交时间', text):
+    elif re.search(r'已过时效|此作业已到截止作答时间|已到截止|作业已截止|作业已结束|超过截止时间|不在作答时间|本课程已结课|作业不支持作答|已过补交时间', text):
         record['availability'] = 'closed'
         record['lifecycle_status'] = 'closed_unsubmitted'
         record['status_label'] = '已过期未交'
         record['overdue_probe_deadline'] = record.get('deadline')
         record['overdue_probed_at'] = now_iso()
-    elif re.search(r'/(?:selectworkquestionyipiyue|preview|view)(?:/|$)', url_path):
+    elif re.search(r'/(?:selectworkquestionyipiyue|preview|view|viewwork)(?:/|$)', url_path):
         record['availability'] = 'closed'
         if record.get('status') != 'submitted':
             record['lifecycle_status'] = 'closed_unsubmitted'
@@ -2006,10 +2065,20 @@ def update_metadata(record, markup, url):
             record['submission_note'] = '已过期，可补交'
             record['overdue_probe_deadline'] = record.get('deadline')
             record['overdue_probed_at'] = now_iso()
+        elif dl_dt and dl_dt <= now and not has_submit_ctrl:
+            record['availability'] = 'closed'
+            if record.get('status') != 'submitted':
+                record['lifecycle_status'] = 'closed_unsubmitted'
+                record['status_label'] = '已过期未交'
+                record['overdue_probe_deadline'] = record.get('deadline')
+                record['overdue_probed_at'] = now_iso()
         elif (dl_dt and dl_dt > now) or record.get('deadline_kind') == 'none':
             record.pop('availability', None)
             if record.get('lifecycle_status') in {'overdue_open', 'closed_unsubmitted', 'not_started'}:
                 record['lifecycle_status'] = 'ongoing'
+    if record.get('availability') in {'closed', 'overdue_open'} and record.get('deadline') and record.get('overdue_probe_deadline') != record.get('deadline'):
+        record['overdue_probe_deadline'] = record.get('deadline')
+        record['overdue_probed_at'] = now_iso()
     if not deadline and record.get('deadline_kind') != 'none' and not record.get('deadline'):
         record['deadline_reason'] = '平台页面未显示截止时间，暂列待核实'
     if re.search(r'作业已提交|您已提交|提交成功', text):
@@ -2139,24 +2208,323 @@ def _cache_record_docs(context, attachments):
     return cached_list
 
 
+def _extract_exam_params(record, catalog=None):
+    """Extract (host, course_id, clazz_id, exam_id, exam_answer_id, cpi) for an exam record."""
+    host = ''
+    cid = clazz = exam_id = answer_id = cpi = ''
+    for u in dom.record_urls(record):
+        p = urlsplit(u)
+        if not host and p.hostname:
+            host = p.hostname
+        q = dom.query_params(u)
+        cid = cid or q.get('courseid') or ''
+        clazz = clazz or q.get('classid') or q.get('clazzid') or ''
+        exam_id = exam_id or q.get('examid') or q.get('taskrefid') or ''
+        answer_id = answer_id or q.get('examanswerid') or q.get('id') or ''
+        cpi = cpi or q.get('cpi') or q.get('personid') or ''
+    if isinstance(record.get('exam_meta'), dict):
+        em = record['exam_meta']
+        cid = cid or str(em.get('course_id') or '')
+        clazz = clazz or str(em.get('clazz_id') or '')
+        exam_id = exam_id or str(em.get('exam_id') or '')
+        answer_id = answer_id or str(em.get('exam_answer_id') or '')
+        cpi = cpi or str(em.get('cpi') or '')
+    if catalog and (not cpi or not host):
+        cat_match = courses.match_catalog_course(record, catalog)
+        if cat_match:
+            cpi = cpi or str(cat_match.get('cpi') or '')
+            host = host or str(cat_match.get('host') or '')
+            cid = cid or str(cat_match.get('course_id') or '')
+            clazz = clazz or str(cat_match.get('clazz_id') or '')
+    return host or 'mooc1.chaoxing.com', cid, clazz, exam_id, answer_id, cpi
+
+
+def _exam_prefix(record, host=''):
+    """Return '/mooc-ans' for school-hosted exams or '/mooc-ans/' URLs, else '/exam-ans'."""
+    for u in dom.record_urls(record):
+        if '/mooc-ans/' in str(u).lower():
+            return '/mooc-ans'
+    if host and school.is_school_host(host):
+        return '/mooc-ans'
+    return '/exam-ans'
+
+
+def _parse_pc_exam_list(markup):
+    """Extract goTest and viewExamAnswer entries {exam_id: {exam_answer_id, deadline, status, title}} from PC exam-list."""
+    out = {}
+    root = dom.parse(markup)
+    for node in root.all('div', attr='onclick'):
+        oc = node.attrs.get('onclick') or ''
+        title_node = node.first('p', cls='overHidden2') or node.first('p')
+        title = dom.clean_text(title_node) if title_node else ''
+        txt = dom.clean_text(node)
+        st = dom.explicit_status(txt)
+        m = re.search(
+            r"goTest\(\s*['\"]?(\d+)['\"]?\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*['\"]([^'\"]*)['\"]",
+            oc,
+        )
+        if m:
+            eid = m.group(2)
+            aid = m.group(3)
+            end_raw = m.group(4).strip()
+            out[eid] = {
+                'course_id': m.group(1),
+                'exam_id': eid,
+                'exam_answer_id': aid,
+                'deadline': standard_time(end_raw) if end_raw else None,
+                'status': st,
+                'title': title,
+            }
+            continue
+        m_view = re.search(
+            r"viewExamAnswer\(\s*['\"]?(\d+)['\"]?\s*,\s*['\"]?(\d+)['\"]?",
+            oc,
+        )
+        if m_view:
+            eid = m_view.group(1)
+            aid = m_view.group(2)
+            out[eid] = {
+                'exam_id': eid,
+                'exam_answer_id': aid,
+                'deadline': None,
+                'status': st if st in {'pending', 'submitted'} else 'submitted',
+                'title': title,
+            }
+    return out
+
+
+def read_exam_content(context, record, stats, *, catalog=None):
+    """Read exam metadata, essay/writing requirements, deadline, status, and questions without bypassing CAPTCHA."""
+    record.pop('readonly', None)
+    host, cid, clazz, exam_id, answer_id, cpi = _extract_exam_params(record, catalog=catalog)
+    if not (cid and clazz and exam_id):
+        raise ValueError('缺少考试标识参数，无法读取考试详情')
+    stats['details'] = stats.get('details', 0) + 1
+    prefix = _exam_prefix(record, host)
+    task_exam_url = f'https://{host}{prefix}/exam/phone/task-exam?courseId={cid}&classId={clazz}&taskrefId={exam_id}' + (f'&cpi={cpi}' if cpi else '')
+    pc_list_url = f'https://{host}{prefix}/mooc2/exam/exam-list?clazzid={clazz}&courseid={cid}' + (f'&cpi={cpi}' if cpi else '') + '&ut=s'
+    preferred_task_url = next(
+        (u for u in dom.record_urls(record) if '/task-exam' in u.lower()),
+        record.get('list_url') or record.get('entry_url') or task_exam_url,
+    )
+
+    def _try_fetch(u):
+        try:
+            return fetch_html(context, u)
+        except Exception:
+            return '', u
+
+    pre_aid = answer_id
+    pre_look_url = (
+        f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}'
+        f'&examId={exam_id}&examAnswerId={pre_aid}&isDetail=true&times=0&newVersion=1&selfAnswerId=0'
+        + (f'&cpi={cpi}' if cpi else '')
+    ) if pre_aid else ''
+    f_pre_look = None
+
+    if http_pool.supports_concurrency(context):
+        with ThreadPoolExecutor(max_workers=3 if pre_look_url else 2) as pool:
+            f_task = pool.submit(_try_fetch, preferred_task_url)
+            f_pc = pool.submit(_try_fetch, pc_list_url)
+            if pre_look_url:
+                f_pre_look = pool.submit(_try_fetch, pre_look_url)
+            task_html, task_final = f_task.result()
+            pc_html, _ = f_pc.result()
+    else:
+        task_html, task_final = _try_fetch(preferred_task_url)
+        pc_html, _ = _try_fetch(pc_list_url)
+
+    pc_items = _parse_pc_exam_list(pc_html) if pc_html else {}
+    pc_info = pc_items.get(exam_id) or {}
+    if pc_info.get('exam_answer_id') and not answer_id:
+        answer_id = pc_info['exam_answer_id']
+    if pc_info.get('title') and not record.get('title'):
+        record['title'] = pc_info['title']
+
+    # Check task-exam / look page for answerId, deadline, notes, and status
+    if task_html:
+        if not answer_id:
+            f_inputs = dom.fields(dom.parse(task_html))
+            answer_id = str(f_inputs.get('examanswerid') or f_inputs.get('answerid') or f_inputs.get('id') or '').strip()
+        if not answer_id:
+            m_aid = re.search(r'examAnswerId\s*[=:]\s*[\'"]?(\d+)', task_html)
+            if m_aid:
+                answer_id = m_aid.group(1)
+        clean_task = dom.clean_text(dom.parse(task_html))
+        start, dl = time_fields(clean_task, record.get('start'))
+        if start:
+            record['start'] = start
+        if dl and not pc_info.get('deadline'):
+            record.update(deadline=dl, deadline_kind='known', deadline_source='exam-detail')
+            record.pop('metadata_needs_check', None)
+        st_task = dom.explicit_status(clean_task)
+        if st_task in {'pending', 'submitted'}:
+            record['status'] = st_task
+        notes_m = re.search(r'class=["\'][^"\']*examNotesRich[^"\']*["\'][^>]*>([\s\S]*?)</div>', task_html, re.I)
+        if notes_m:
+            notes_raw = notes_m.group(1).strip()
+            notes_plain = dom.clean_text(dom.parse(notes_raw)).strip()
+            if notes_plain:
+                record['instructions_html'] = dom.safe_html(dom.parse(notes_raw))
+                record['instructions_text'] = notes_plain
+                record['instructions_source'] = 'exam_notes'
+                cc = dict(record.get('compliance_card') or {})
+                if re.search(r'PDF', notes_plain, re.I):
+                    cc['allowed_extensions'] = ['PDF']
+                if re.search(r'仅限提交一次|不设补交|不可重交', notes_plain):
+                    cc['resubmit_limit'] = 0
+                    cc['allow_makeup'] = False
+                if cc:
+                    record['compliance_card'] = cc
+
+    if pc_info.get('deadline'):
+        record.update(deadline=pc_info['deadline'], deadline_kind='known', deadline_source='exam-list')
+        record.pop('metadata_needs_check', None)
+    if pc_info.get('status') in {'pending', 'submitted'}:
+        record['status'] = pc_info['status']
+    if record.get('status') not in {'pending', 'submitted'}:
+        record['status'] = 'pending'
+    record['status_checked_at'] = now_iso()
+    record['metadata_checked_at'] = now_iso()
+
+    if not answer_id:
+        # Fallback: try phone/look without answerId or examnotes
+        notes_url = f'https://{host}{prefix}/exam/test/examcode/examnotes?courseId={cid}&classId={clazz}&examId={exam_id}' + (f'&cpi={cpi}' if cpi else '')
+        nh, _ = _try_fetch(notes_url)
+        if nh:
+            fi = dom.fields(dom.parse(nh))
+            answer_id = str(fi.get('answerid') or fi.get('examanswerid') or '').strip()
+
+    questions = []
+    final_detail_url = task_final
+    if answer_id:
+        look_url = (
+            f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}'
+            f'&examId={exam_id}&examAnswerId={answer_id}&isDetail=true&times=0&newVersion=1&selfAnswerId=0'
+            + (f'&cpi={cpi}' if cpi else '')
+        )
+        if f_pre_look is not None and answer_id == pre_aid:
+            det_html, det_final = f_pre_look.result()
+        else:
+            det_html, det_final = _try_fetch(look_url)
+        if det_html and not dom.is_login(det_html, det_final):
+            final_detail_url = det_final
+            download = asset_downloader(context)
+            questions = dom.parse_questions(det_html, det_final, download)
+            # If exam has multiple questions in .maskSheetUl, fetch remaining ones concurrently
+            extra_qids = re.findall(r'<li[^>]*\bdata=["\'](\d+)["\']', det_html)
+            if len(extra_qids) > len(questions):
+                seen_qids = {q['id'] for q in questions}
+                extra_urls = [
+                    f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}&examId={exam_id}&examAnswerId={answer_id}&isDetail=true&questionLinkId={qlid}&times=0&newVersion=1&selfAnswerId=0'
+                    + (f'&cpi={cpi}' if cpi else '')
+                    for qlid in extra_qids[:40]
+                ]
+                if http_pool.supports_concurrency(context) and len(extra_urls) > 1:
+                    with ThreadPoolExecutor(max_workers=4) as qpool:
+                        sub_pages = list(qpool.map(_try_fetch, extra_urls))
+                else:
+                    sub_pages = [_try_fetch(eu) for eu in extra_urls]
+                for sm, sf in sub_pages:
+                    if not sm:
+                        continue
+                    for sq in dom.parse_questions(sm, sf, download):
+                        if sq['id'] not in seen_qids:
+                            seen_qids.add(sq['id'])
+                            questions.append(sq)
+
+    pc_notes_url = (
+        f'https://{host}{prefix}/exam/test/examcode/examnotes?courseId={cid}&classId={clazz}&examId={exam_id}'
+        + (f'&cpi={cpi}' if cpi else '')
+        + (f'&id={answer_id}' if answer_id else '')
+    )
+    record['exam_meta'] = {
+        'host': host, 'course_id': cid, 'clazz_id': clazz,
+        'exam_id': exam_id, 'exam_answer_id': answer_id, 'cpi': cpi,
+    }
+    record['answer_url'] = pc_notes_url
+    record['work_url'] = pc_notes_url
+    if questions:
+        record.pop('degradation_card', None)
+        record['questions'] = questions
+        record['question_count'] = len(questions)
+        record['requirements'] = '\n\n'.join(q['text'] for q in questions)
+        record['content_version'] = CONTENT_VERSION
+        record['content_status'] = 'ready'
+        record['content_complete'] = True
+        record['content_last_read'] = now_iso()
+        record['content_entry_checked'] = final_detail_url
+    else:
+        record['content_status'] = '考试题目暂未返回，已同步当前状态'
+    update_field_sources(record)
+
+
 def read_content(context, record, stats):
     if record.get('source_kind') == lab.SOURCE_KIND:
-        from homework_lab_auth import ensure_session
+        from homework_lab_auth import ensure_session, invalidate_session
         target = record.get('lab_report') or {}
         origin = ensure_session(context, target.get('origin'), target.get('fid'))
         current = dict(record, lab_report=dict(target, origin=origin))
         stats['details'] += 1
-        patch = lab.read_report(context, current)
-        if patch.get('questions'):
-            patch['content_version'] = CONTENT_VERSION
-        record.update(patch)
-        if hasattr(lab, 'read_report_extras'):
-            try:
-                record.update(lab.read_report_extras(context, record, docs_dir=CONTENT_DIR / 'docs'))
-            except Exception:
-                pass
+        use_parallel_lab = (
+            http_pool.supports_concurrency(context)
+            and hasattr(lab, 'read_report_extras')
+            and bool((current.get('lab_report') or {}).get('course_id'))
+            and lab.read_report_extras is getattr(lab, '_DEFAULT_READ_REPORT_EXTRAS', lab.read_report_extras)
+        )
+        if use_parallel_lab:
+            import homework_lab_courses as lab_courses
+            def _run_report():
+                try:
+                    return lab.read_report(context, current)
+                except RuntimeError as exc:
+                    if 'LOGIN_REQUIRED' in str(exc):
+                        invalidate_session(context, target.get('origin'), target.get('fid'))
+                        refreshed_origin = ensure_session(context, target.get('origin'), target.get('fid'))
+                        return lab.read_report(context, dict(record, lab_report=dict(target, origin=refreshed_origin)))
+                    raise
+            def _run_materials():
+                try:
+                    return lab_courses.match_course_materials(context, current, docs_dir=CONTENT_DIR / 'docs')
+                except Exception:
+                    return {}
+            with ThreadPoolExecutor(max_workers=2) as lpool:
+                f_rep = lpool.submit(_run_report)
+                f_mat = lpool.submit(_run_materials)
+                patch = f_rep.result()
+                mat_info = f_mat.result()
+            if patch.get('questions'):
+                patch['content_version'] = CONTENT_VERSION
+            record.update(patch)
+            if isinstance(mat_info, dict):
+                for mkey in ('primary_material', 'course_materials', 'checked_paths'):
+                    if mat_info.get(mkey):
+                        record[mkey] = mat_info[mkey]
+            det_now = record.get('lab_report') or {}
+            if str(det_now.get('type')) == '1' and not det_now.get('edit_form_url'):
+                try:
+                    record.update(lab.read_report_extras(context, record, docs_dir=CONTENT_DIR / 'docs'))
+                except Exception:
+                    pass
+        else:
+            patch = lab.read_report(context, current)
+            if patch.get('questions'):
+                patch['content_version'] = CONTENT_VERSION
+            record.update(patch)
+            if hasattr(lab, 'read_report_extras'):
+                try:
+                    record.update(lab.read_report_extras(context, record, docs_dir=CONTENT_DIR / 'docs'))
+                except Exception:
+                    pass
         record.pop('metadata_needs_check', None)
         update_field_sources(record)
+        return
+    if record.get('source_kind') == 'exam' or any(
+        any(tok in u.lower() for tok in ('/exam-ans/', '/exam/phone/', '/mooc2/exam/'))
+        for u in dom.record_urls(record)
+    ):
+        record['source_kind'] = 'exam'
+        read_exam_content(context, record, stats)
         return
     url = record.get('entry_url') or record.get('list_url') or record.get('work_url')
     if not url:
@@ -2226,15 +2594,29 @@ def read_content(context, record, stats):
         page_links = dom.extract_mobile_question_links(markup, final)
         if len(page_links) > len(questions):
             seen_qids = {q['id'] for q in questions}
-            for link in page_links[:80]:
-                try:
-                    sub_markup, sub_final = fetch_html(context, link)
-                    for sq in dom.parse_questions(sub_markup, sub_final, download):
-                        if sq['id'] not in seen_qids:
-                            seen_qids.add(sq['id'])
-                            questions.append(sq)
-                except Exception:
+            targets_links = page_links[:80]
+            if http_pool.supports_concurrency(context) and len(targets_links) > 1:
+                def _fetch_sub(lnk):
+                    try:
+                        return fetch_html(context, lnk)
+                    except Exception:
+                        return '', lnk
+                with ThreadPoolExecutor(max_workers=min(6, len(targets_links))) as qpool:
+                    sub_results = list(qpool.map(_fetch_sub, targets_links))
+            else:
+                sub_results = []
+                for lnk in targets_links:
+                    try:
+                        sub_results.append(fetch_html(context, lnk))
+                    except Exception:
+                        continue
+            for sub_markup, sub_final in sub_results:
+                if not sub_markup:
                     continue
+                for sq in dom.parse_questions(sub_markup, sub_final, download):
+                    if sq['id'] not in seen_qids:
+                        seen_qids.add(sq['id'])
+                        questions.append(sq)
     if not questions:
         tried_paths.append({'level': 'L3', 'name': '空题回退探测', 'reason': '常规 DOM 未解析到题目'})
         fallback = resolve_empty_work_fallback(context, record, final, markup, fetch_html, asset=download)
@@ -2341,20 +2723,33 @@ def needs_entry_upgrade(record):
                 and record.get('content_entry_checked') != entry)
 
 
+def _is_transient_network_error(err_text) -> bool:
+    s = str(err_text or '')
+    return bool(re.search(
+        r'timed out|timeout|超时|Connection|RemoteDisconnected|IncompleteRead|BadStatusLine|SSLError|EOF|10054|10053|10060|网络连接被中断',
+        s,
+        re.I,
+    ))
+
+
 def skipped_by_cache(record, *, force_key, valid, due, attempted, identity_probe, entry_upgrade):
     """True when this pass may reuse the stored content instead of re-reading.
 
     Two independent rules share one bypass list (an explicit refresh, an identity
     probe or an entry upgrade):
-      1. a recent read error backs off, so a failing course is not retried on
-         every pass;
+      1. a recent non-network read error backs off, so a failing course is not
+         retried on every pass (transient network drops retry immediately);
       2. an unchanged record inside its metadata window is reused as it is.
     """
     if force_key or record.get('metadata_needs_check') or identity_probe or entry_upgrade:
         return False
     now = datetime.now()
-    if record.get('content_error') and attempted and now - attempted < ERROR_BACKOFF:
-        return True
+    err = record.get('content_error')
+    if err:
+        if _is_transient_network_error(err):
+            return False
+        if attempted and now - attempted < ERROR_BACKOFF:
+            return True
     return (valid and not due) or (not valid and bool(attempted) and now - attempted < ERROR_BACKOFF)
 
 
@@ -2382,6 +2777,35 @@ def check_submission(key, on_auth=None, wait=True):
             def _fetch_target_status():
                 if selected.get('source_kind') == lab.SOURCE_KIND:
                     collect_lab_reports(context, state, stats, only=canonical)
+                elif selected.get('source_kind') == 'exam':
+                    cat_courses = (state.get('course_catalog') or {}).get('courses') if isinstance(state.get('course_catalog'), dict) else None
+                    host, cid, clazz, exam_id, answer_id, cpi = _extract_exam_params(selected, catalog=cat_courses)
+                    if cid and clazz:
+                        collect_exams(context, state, stats, only=(cid, clazz))
+                        prefix = _exam_prefix(selected, host)
+                        pc_info = {}
+                        pc_url = f'https://{host}{prefix}/mooc2/exam/exam-list?clazzid={clazz}&courseid={cid}' + (f'&cpi={cpi}' if cpi else '') + '&ut=s'
+                        try:
+                            pc_html, _ = fetch_html(context, pc_url)
+                            pc_info = _parse_pc_exam_list(pc_html).get(exam_id) or {}
+                            if pc_info.get('status') in {'pending', 'submitted'}:
+                                selected['status'] = pc_info['status']
+                            if pc_info.get('deadline'):
+                                selected.update(deadline=pc_info['deadline'], deadline_kind='known', deadline_source='exam-list')
+                            selected['status_checked_at'] = now_iso()
+                        except Exception:
+                            pass
+                        answer_id = answer_id or pc_info.get('exam_answer_id') or ''
+                        if pc_info.get('status') not in {'pending', 'submitted'} and answer_id:
+                            look_url = f'https://{host}{prefix}/exam/phone/look?courseId={cid}&classId={clazz}&examId={exam_id}&examAnswerId={answer_id}' + (f'&cpi={cpi}' if cpi else '')
+                            try:
+                                lk_html, _ = fetch_html(context, look_url)
+                                lk_text = dom.clean_text(dom.parse(re.sub(r'<script[\s\S]*?</script>', ' ', lk_html, flags=re.I)))
+                                if '交卷成功' in lk_text or '待批阅' in lk_text:
+                                    selected['status'] = 'submitted'
+                                    selected['status_checked_at'] = now_iso()
+                            except Exception:
+                                pass
                 else:
                     ids = course_ids(selected)
                     if ids:
@@ -2872,7 +3296,37 @@ def _read_records_now(context, state, stats, eligible, verified_sites):
                 return key, rec_copy, id_probe, local_stats, exc
 
         with ThreadPoolExecutor(max_workers=min(6, len(work_copies))) as pool:
-            read_results = list(pool.map(_read_one, work_copies))
+            futures = {pool.submit(_read_one, item): item for item in work_copies}
+            read_results = []
+            completed_count = 0
+            retry_items = []
+            for fut in as_completed(futures):
+                res = fut.result()
+                read_results.append(res)
+                key, updated, identity_probe, local_stats, err = res
+                if err is not None and _is_transient_network_error(err):
+                    retry_items.append((key, copy.deepcopy(state['assignments'].get(key) or updated), identity_probe))
+                completed_count += 1
+                if completed_count % 6 == 0:
+                    # Incremental checkpoint so an interrupted sync resumes from breakpoint.
+                    for r_key, r_upd, r_probe, r_stats, r_err in read_results:
+                        rec_ref = state['assignments'].get(r_key)
+                        if rec_ref and r_err is None:
+                            rec_ref.clear()
+                            rec_ref.update(r_upd)
+                            if r_probe:
+                                rec_ref['identity_probe_done'] = True
+                            rec_ref.pop('content_error', None)
+                    save_state(state)
+
+        if retry_items:
+            time.sleep(1.0)
+            PROGRESS(f'正在断点重连补读 {len(retry_items)} 份网络中断作业…')
+            retry_map = {}
+            with ThreadPoolExecutor(max_workers=min(3, len(retry_items))) as retry_pool:
+                for res in retry_pool.map(_read_one, retry_items):
+                    retry_map[res[0]] = res
+            read_results = [retry_map.get(res[0], res) for res in read_results]
 
         for key, updated, identity_probe, local_stats, err in read_results:
             stats['details'] += local_stats['details']
@@ -2888,6 +3342,7 @@ def _read_records_now(context, state, stats, eligible, verified_sites):
                 record.pop('content_error', None)
             else:
                 _handle_read_error(state, record, key, err, verified_sites, stats)
+        save_state(state)
         reconcile_aliases(state)
         upgraded = set()
         for key, _, _ in eligible:

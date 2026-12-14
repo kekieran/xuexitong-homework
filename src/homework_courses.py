@@ -213,6 +213,17 @@ def parse_pc_course_list(markup: str, *, origin: str, host: str, fid: str = '', 
         card_text = dom.clean_text(card)
         start_date, end_date = _extract_card_dates(card, card_text)
         is_ended = _parse_is_ended(card, card_text)
+        teacher = ''
+        class_name = ''
+        for node in card.all('p'):
+            txt = shared.collapse_whitespace(dom.clean_text(node))
+            if not txt:
+                continue
+            cls = node.attrs.get('class', '')
+            if 'teacher' in cls or txt.startswith(('教师', '主讲')):
+                teacher = re.sub(r'^(?:教师|主讲教师?)\s*[：:]\s*', '', txt)
+            elif 'class' in cls or txt.startswith('班级'):
+                class_name = re.sub(r'^班级\s*[：:]\s*', '', txt)
         courses.append({
             'origin': origin,
             'host': host,
@@ -221,6 +232,8 @@ def parse_pc_course_list(markup: str, *, origin: str, host: str, fid: str = '', 
             'clazz_id': clazz_id,
             'cpi': cpi,
             'course_name': course_name,
+            'teacher': teacher,
+            'class_name': class_name,
             'start_date': start_date,
             'end_date': end_date,
             'is_ended': is_ended,
@@ -712,6 +725,66 @@ def archive_past_semester_records(
 # ---------------------------------------------------------------------------
 # Four-tier course name resolver
 # ---------------------------------------------------------------------------
+
+def _norm_course_text(value: str) -> str:
+    return re.sub(r'[《》<>（）()\[\]【】\s:：—_-]+', '', str(value or '')).casefold()
+
+
+def match_catalog_course(record: dict, catalog: list[dict] | None) -> dict | None:
+    """Cross-verify and match a record to a catalog course using IDs, cpi, course/class/teacher."""
+    if not isinstance(record, dict) or not catalog:
+        return None
+    rec_cid = str(record.get('course_id') or '').strip()
+    rec_clazz = str(record.get('clazz_id') or '').strip()
+    rec_cpi = str(record.get('cpi') or '').strip()
+    for field in ('entry_url', 'work_url', 'list_url', 'answer_url'):
+        raw = record.get(field) or ''
+        c, cl = dom.course_class_pair(raw)
+        if c and not rec_cid:
+            rec_cid = c
+        if cl and not rec_clazz:
+            rec_clazz = cl
+        if not rec_cpi and raw:
+            q = parse_qs(urlsplit(raw).query)
+            rec_cpi = str((q.get('cpi') or q.get('personid') or [''])[0]).strip()
+    rec_name = _norm_course_text(record.get('course') or record.get('course_name') or '')
+    rec_class = _norm_course_text(record.get('class_name') or '')
+    rec_teacher = _norm_course_text(record.get('teacher') or '')
+
+    best = None
+    best_score = 0
+    for item in catalog:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get('course_id') or '').strip()
+        clazz = str(item.get('clazz_id') or '').strip()
+        cpi = str(item.get('cpi') or '').strip()
+        score = 0
+        if rec_cid and cid == rec_cid:
+            score += 40
+            if rec_clazz and clazz == rec_clazz:
+                score += 50
+        elif rec_clazz and clazz == rec_clazz:
+            score += 35
+        if rec_cpi and cpi and cpi == rec_cpi:
+            score += 20
+        cname = _norm_course_text(item.get('course_name') or '')
+        if rec_name and cname:
+            if rec_name == cname:
+                score += 25
+            elif rec_name in cname or cname in rec_name:
+                score += 12
+        it_class = _norm_course_text(item.get('class_name') or '')
+        if rec_class and it_class and (rec_class == it_class or rec_class in it_class):
+            score += 10
+        it_teacher = _norm_course_text(item.get('teacher') or '')
+        if rec_teacher and it_teacher and (rec_teacher == it_teacher or rec_teacher in it_teacher):
+            score += 10
+        if score > best_score:
+            best_score = score
+            best = item
+    return best if best_score >= 40 else None
+
 
 def resolve_course_name(
     *,

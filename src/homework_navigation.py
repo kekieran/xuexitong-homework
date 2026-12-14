@@ -47,11 +47,152 @@ def _literal_concat(expression, values):
     return html.unescape(output)
 
 
+def _norm_title(value):
+    return re.sub(r'[《》<>（）()\[\]【】\s:：—_-]+', '', str(value or '')).casefold()
+
+
+def _extract_getallwork_li_rows(root, base_url):
+    """Parse all assignment <li>/<tr > rows on /getAllWork (including expired/submitted items)."""
+    items = []
+    for li in root.all('li'):
+        links = [a for a in li.all('a') if dom.platform_url(urljoin(base_url, html.unescape((a.attrs.get('href') or '').strip())))]
+        inspect_links = [a for a in li.all('a', cls='inspectTask')]
+        row_text = dom.clean_text(li)
+        if not row_text or (not links and not inspect_links):
+            continue
+        if not re.search(r'开始时间|截止时间|作业状态|viewWork|selectWorkQuestion|doHomeWork', _serialize(li), re.I):
+            continue
+        row_urls = []
+        row_ids = set()
+        for a in links:
+            href = html.unescape((a.attrs.get('href') or '').strip())
+            if not href or href.startswith('javascript:'):
+                continue
+            cand = urljoin(base_url, href)
+            if dom.platform_url(cand):
+                row_urls.append(cand)
+                row_ids.update(dom.url_identity(cand))
+        for a in inspect_links:
+            task = (a.attrs.get('data') or '').strip()
+            if task:
+                c, cl = dom.course_class_pair(base_url)
+                h = dom.platform_host(urlsplit(base_url).hostname)
+                if c and cl:
+                    row_ids.add(f'{h}:{c}:{cl}:taskrefid:{task}')
+                    row_ids.add(f'{h}:{c}:{cl}:workid:{task}')
+        # Extract title from span/p/a or first non-label segment
+        title = ''
+        for a in inspect_links:
+            t = shared.collapse_whitespace(a.attrs.get('title', ''))
+            if t:
+                title = t
+                break
+        if not title:
+            for tag in ('h3', 'h4', 'p', 'span', 'a'):
+                for node in li.all(tag):
+                    txt = shared.collapse_whitespace(dom.clean_text(node))
+                    if not txt or len(txt) < 2:
+                        continue
+                    if re.match(r'^(?:开始时间|截止时间|作业状态|查看|去完成|待做|已过期|已完成|已提交|未交|\d+分)', txt):
+                        continue
+                    title = txt
+                    break
+                if title:
+                    break
+        items.append({'node': li, 'text': row_text, 'title': title, 'urls': row_urls, 'ids': row_ids})
+    return items
+
+
+def _match_getallwork_li_row(record, markup, url, fetch_html, context):
+    """Fallback matcher on /getAllWork for expired or submitted rows without inspectTask."""
+    expected = identities(record)
+    course, clazz = dom.course_class_pair(url)
+    host = dom.platform_host(urlsplit(url).hostname)
+    prefix = f'{host}:{course}:{clazz}:'
+    wanted_nums = {x.split(':')[-1] for x in expected if x.startswith(prefix) and x.split(':')[-2] in {'taskrefid', 'workid'}}
+    rec_title = _norm_title(record.get('title'))
+
+    pages = [(markup, url)]
+    visited_urls = {url}
+    root0 = dom.parse(markup)
+    # Collect pagination links on /getAllWork (up to 4 extra pages)
+    page_urls = []
+    for a in root0.all('a'):
+        href = html.unescape((a.attrs.get('href') or '').strip())
+        if href and re.search(r'/work/getAllWork\b', href, re.I) and re.search(r'(?:page|pageNum)=', href, re.I):
+            cand = urljoin(url, href)
+            if dom.platform_url(cand) and cand not in visited_urls and cand not in page_urls:
+                page_urls.append(cand)
+
+    def _search_in(page_markup, page_url):
+        proot = dom.parse(page_markup)
+        rows = _extract_getallwork_li_rows(proot, page_url)
+        id_hits = [r for r in rows if (r['ids'] & expected) or any(
+            any(f'id={num}' in u or f'workId={num}' in u for num in wanted_nums) for u in r['urls']
+        )]
+        if len(id_hits) == 1:
+            return id_hits[0]
+        if rec_title:
+            title_hits = [r for r in rows if _norm_title(r['title']) == rec_title]
+            if len(title_hits) == 1:
+                return title_hits[0]
+        return None
+
+    matched = _search_in(markup, url)
+    if matched is None and callable(fetch_html):
+        for pu in page_urls[:4]:
+            visited_urls.add(pu)
+            try:
+                pm, pf = fetch_html(context, pu)
+                matched = _search_in(pm, pf)
+                if matched is not None:
+                    break
+            except Exception:
+                continue
+    if matched is None:
+        return None
+
+    import homework_engine as engine
+    row_text = matched['text']
+    row_status = dom.explicit_status(row_text)
+    start, deadline = engine.time_fields(row_text, record.get('start'))
+    if start:
+        record['start'] = start
+    if deadline:
+        record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
+        record.pop('metadata_needs_check', None)
+    record['metadata_checked_at'] = engine.now_iso()
+    if matched['title'] and not record.get('title'):
+        record['title'] = matched['title']
+    view_url = next((u for u in matched['urls'] if re.search(r'selectworkquestion|/work/view|dohomework', u, re.I)), None)
+    if matched['ids']:
+        record['identities'] = sorted(expected | matched['ids'])
+    if row_status == 'submitted':
+        record['status'] = 'submitted'
+        if view_url:
+            record['work_url'] = view_url
+        return ('_SUBMITTED_', view_url or url, _serialize(matched['node']))
+    if '已过期' in row_text or '已截止' in row_text:
+        record['availability'] = 'closed'
+        record['lifecycle_status'] = 'closed_unsubmitted'
+        record['status_label'] = '已过期未交'
+        if record.get('deadline'):
+            record['overdue_probe_deadline'] = record['deadline']
+            record['overdue_probed_at'] = engine.now_iso()
+        if view_url and re.search(r'selectworkquestion', view_url, re.I):
+            # View link on expired homework still lets us read the original questions!
+            return view_url
+        return ('_CLOSED_', view_url or url, _serialize(matched['node']))
+    if view_url:
+        return view_url
+    return None
+
+
 def _school_entry(context, record, markup, url, fetch_html):
     root = dom.parse(markup)
     anchors = root.all('a', cls='inspectTask')
     if not anchors:
-        return None
+        return _match_getallwork_li_row(record, markup, url, fetch_html, context)
     course, clazz = dom.course_class_pair(url)
     host = dom.platform_host(urlsplit(url).hostname)
     expected = identities(record)
@@ -69,7 +210,10 @@ def _school_entry(context, record, markup, url, fetch_html):
             raise ValueError('目标作业缺少独立列表行，无法核实')
         rows[id(row)] = (row, a)
     if len(rows) != 1:
-        raise ValueError('课程列表中无法唯一定位目标作业，未读取其他作业')
+        li_match = _match_getallwork_li_row(record, markup, url, fetch_html, context)
+        if li_match is not None:
+            return li_match
+        raise ValueError('课程列表中未能定位该作业（不影响其他作业）')
     row, anchor = next(iter(rows.values()))
     task = anchor.attrs['data']
     row_anchors = row.all('a', cls='inspectTask')
@@ -208,15 +352,16 @@ _ALIAS_TARGET_PATHS = {
 }
 
 
-def _redirect_aliases(record, entry, final, markup):
+def _redirect_aliases(record, entry, final, markup, prev_final=''):
     """An observed official task entry redirect may prove a task/work alias.
 
     Require matching scope and agreement between final URL and form; numeric
     equality alone is never used as evidence.
     """
-    start = urlsplit(entry)
+    source_entry = prev_final if (prev_final and '/work/phone/task-work' in urlsplit(prev_final).path.lower()) else entry
+    start = urlsplit(source_entry)
     end = urlsplit(final)
-    q = dom.query_params(entry)
+    q = dom.query_params(source_entry)
     start_path = start.path.lower()
     valid_source = (
         (start_path.endswith('/examapi/intoexamorwork') and q.get('workorexam') == 'work')
@@ -228,7 +373,7 @@ def _redirect_aliases(record, entry, final, markup):
     if end.path.lower() not in _ALIAS_TARGET_PATHS:
         return set()
     known = identities(record)
-    source = set(dom.url_identity(entry)) & known
+    source = set(dom.url_identity(source_entry)) & known
     source = {x for x in source if ':taskrefid:' in x}
     targets = {x for x in dom.url_identity(final) if ':workid:' in x}
     if len(source) != 1 or len(targets) != 1:
@@ -237,11 +382,17 @@ def _redirect_aliases(record, entry, final, markup):
     scope = task.rsplit(':', 2)[0]
     if work.rsplit(':', 2)[0] != scope:
         return set()
-    f = {str(k).lower(): v for k,v in dom.fields(dom.parse(markup)).items() if k}
+    f = {str(k).lower(): v for k, v in dom.fields(dom.parse(markup)).items() if k}
     parts = work.split(':')
-    if (f.get('courseid'), f.get('classid',f.get('clazzid')), f.get('workid')) != (parts[1],parts[2],parts[4]):
-        return set()
-    if any(x.rsplit(':',1)[0] == work.rsplit(':',1)[0] and x != work for x in known):
+    form_pair = (f.get('courseid'), f.get('classid', f.get('clazzid')), f.get('workid'))
+    # Some mobile closed/expired tip pages ("已过时效，不能操作!") omit hidden form inputs;
+    # when both entry and final URL share exact host/course/class and taskrefId->workId, allow URL proof.
+    if form_pair != (parts[1], parts[2], parts[4]):
+        if any(form_pair):
+            return set()
+        if not (start_path.endswith('/work/phone/task-work') and task.rsplit(':', 1)[-1] == parts[4]):
+            return set()
+    if any(x.rsplit(':', 1)[0] == work.rsplit(':', 1)[0] and x != work for x in known):
         return set()
     record['identity_source'] = 'official-entry-redirect-and-form'
     return {task, work}
@@ -259,24 +410,28 @@ def _update_verified_title(record, markup):
         record['title'] = next(iter(titles))
 
 
-def _direct_work_priority(url, known_ids):
+def _direct_work_priority(url, known_ids, *, prefer_view=False):
     """Rank verified direct do-homework URLs ahead of slow redirect/list URLs."""
     path = urlsplit(url).path.lower()
-    if '/view' in path or 'selectworkquestion' in path:
-        return None
-    if '/dohomeworknew' not in path and '/dohomework' not in path:
-        return None
     url_ids = set(dom.url_identity(url))
     if url_ids and not (url_ids & known_ids):
         return None
-    return 0 if '/dohomeworknew' in path else (2 if '/phone/' in path else 1)
+    if '/dohomeworknew' in path or '/dowork' in path:
+        return 0
+    if '/dohomework' in path:
+        return 2 if '/phone/' in path else 1
+    if prefer_view and ('/selectworkquestionyipiyue' in path or '/mooc2/work/view' in path or '/work/viewwork' in path):
+        if '/selectworkquestionyipiyue' in path and '/phone/' in path and 'isreport=false' not in url.lower():
+            return None
+        return 3 if url_ids else None
+    return None
 
 
-def _prioritized_work_urls(urls, known_ids):
+def _prioritized_work_urls(urls, known_ids, *, prefer_view=False):
     ranked = []
     fallback = []
     for url in urls:
-        prio = _direct_work_priority(url, known_ids)
+        prio = _direct_work_priority(url, known_ids, prefer_view=prefer_view)
         if prio is not None:
             ranked.append((prio, url))
         else:
@@ -331,7 +486,26 @@ def _mooc2_task_target(markup, base):
     return None
 
 
+def _extract_task_work_summary(record, markup, final):
+    if '/work/phone/task-work' not in urlsplit(final).path.lower():
+        return
+    import homework_engine as engine
+    text = dom.clean_text(dom.parse(markup))
+    start, deadline = engine.time_fields(text, record.get('start'))
+    if start and not record.get('start'):
+        record['start'] = start
+    if deadline and record.get('deadline_kind') != 'known':
+        record.update(deadline=deadline, deadline_kind='known', deadline_source='task-work')
+        record.pop('metadata_needs_check', None)
+    m_sum = re.search(r'(共包含\d+道题目[^。\n]*)', text)
+    if m_sum and not record.get('question_summary'):
+        record['question_summary'] = m_sum.group(1).strip()
+    record['metadata_checked_at'] = engine.now_iso()
+
+
 def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
+    task_work_view_url = None
+    prev_final = ''
     for _ in range(6):
         if entry in seen:
             raise ValueError('作业页面发生循环跳转，未读取其他作业')
@@ -345,40 +519,61 @@ def _walk_work_entry(context, record, fetch_html, entry, urls, seen):
             _, resolved_url, row_markup = school
             return row_markup, resolved_url
         if school:
+            prev_final = final
             entry = school
             continue
         if '/getallwork' in urlsplit(final).path.lower():
-            raise ValueError('课程列表没有唯一可验证的作业入口')
+            raise ValueError('课程列表未找到该作业入口')
         actual = set(dom.page_identity(markup, final))
         if not actual.intersection(identities(record)):
-            aliases = _redirect_aliases(record, entry, final, markup)
+            aliases = _redirect_aliases(record, entry, final, markup, prev_final=prev_final)
             if not aliases:
                 raise ValueError(IDENTITY_MISMATCH)
             record['identities'] = sorted(identities(record) | aliases)
         _update_verified_title(record, markup)
         record['identities'] = sorted(identities(record) | actual)
+        _extract_task_work_summary(record, markup, final)
         if _extract_not_started_info(record, markup, final):
             return markup, final
+        # If mobile doHomeWork returned "已过时效，不能操作!" or closed message, fall back to task-work's view URL.
+        if re.search(r'已过时效|不能操作|此作业已到截止作答时间', markup):
+            import homework_engine as engine
+            engine.update_metadata(record, markup, final)
+            if task_work_view_url and task_work_view_url not in seen and dom.platform_url(task_work_view_url):
+                prev_final = final
+                entry = task_work_view_url
+                continue
         if dom.parse_questions(markup, final) and '/phone/' not in urlsplit(final).path:
             return markup, final
         mooc2_next = _mooc2_task_target(markup, final)
         if mooc2_next and mooc2_next not in seen and dom.platform_url(mooc2_next):
+            prev_final = final
             entry = mooc2_next
             continue
         # An already observed PC URL is preferred to incomplete mobile paging.
-        pc = next((u for u in urls if u not in seen and '/dohomeworknew' in urlsplit(u).path.lower() and set(dom.url_identity(u)) & identities(record)), None)
+        pc = next((u for u in urls if u not in seen and ('/dohomeworknew' in urlsplit(u).path.lower() or '/dowork' in urlsplit(u).path.lower()) and set(dom.url_identity(u)) & identities(record)), None)
         if pc:
+            prev_final = final
             entry = pc
-            continue
-        phone = dom.phone_entry(markup, final)
-        if phone and phone not in seen and dom.platform_url(phone):
-            entry = phone
             continue
         if '/selectworkquestionyipiyue' in urlsplit(final).path.lower():
             report_detail = dom.phone_report_detail(markup, final)
             if report_detail and report_detail not in seen and dom.platform_url(report_detail):
+                prev_final = final
                 entry = report_detail
                 continue
+        view_cand = dom.phone_view_entry(markup, final)
+        if view_cand and dom.platform_url(view_cand):
+            task_work_view_url = view_cand
+        phone = dom.phone_entry(markup, final)
+        if phone and phone not in seen and dom.platform_url(phone):
+            prev_final = final
+            entry = phone
+            continue
+        if task_work_view_url and task_work_view_url not in seen and dom.platform_url(task_work_view_url):
+            prev_final = final
+            entry = task_work_view_url
+            continue
         return markup, final
     raise ValueError('作业入口跳转次数过多，已停止读取')
 
@@ -387,6 +582,8 @@ IDENTITY_MISMATCH = '网页作业标识与目标不一致，已停止读取'
 LIST_ENTRY_ERRORS = frozenset((
     '课程列表没有唯一可验证的作业入口',
     '课程列表中无法唯一定位目标作业，未读取其他作业',
+    '课程列表未找到该作业入口',
+    '课程列表中未能定位该作业（不影响其他作业）',
 ))
 
 
@@ -399,25 +596,23 @@ def resolve_work_page(context, record, fetch_html):
     urls = [u for u in dom.record_urls(record) if dom.platform_url(u)]
     if not urls or not identities(record):
         raise ValueError('尚未取得可验证的作业入口')
-    ordered = _prioritized_work_urls(urls, identities(record))
+    prefer_view = (record.get('status') == 'submitted' or record.get('availability') == 'closed')
+    ordered = _prioritized_work_urls(urls, identities(record), prefer_view=prefer_view)
     seen = set()
-    try:
-        return _walk_work_entry(context, record, fetch_html, ordered[0], urls, seen)
-    except NotInClassError:
-        raise
-    except (ValueError, RuntimeError, OSError) as exc:
-        if ordered[0] == urls[0] or str(exc) == '作业登录或平台地址校验未通过' or urls[0] in seen:
-            raise
+    last_exc = None
+    for candidate_url in ordered:
+        if candidate_url in seen:
+            continue
         try:
-            return _walk_work_entry(context, record, fetch_html, urls[0], urls, seen)
+            return _walk_work_entry(context, record, fetch_html, candidate_url, urls, seen)
         except NotInClassError:
             raise
-        except (ValueError, RuntimeError, OSError) as second:
-            # The fallback only reached the generic course list; the direct
-            # work page's own failure says more about this assignment.
-            if str(second) in LIST_ENTRY_ERRORS:
-                raise exc from None
-            raise
+        except (ValueError, RuntimeError, OSError) as exc:
+            if str(exc) == '作业登录或平台地址校验未通过':
+                raise
+            if last_exc is None or str(exc) not in LIST_ENTRY_ERRORS:
+                last_exc = exc
+    raise last_exc or ValueError('尚未取得可验证的作业入口')
 
 
 _STATUS_ONLY_RE = re.compile(r'^(?:未交|未提交|已交|已提交|已完成|待批阅|已批阅|已过期|未开始|待作答)$')

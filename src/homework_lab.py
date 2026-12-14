@@ -31,6 +31,8 @@ READ_PATHS = {
     'children': '/labTemplate/report/my/getWordSubReportFillList',
     'instructions': '/labTemplate/report/fill/getDefaultFormData',
     'edit_form': '/labTemplate/report/fill/getStuEditFormUrl',
+    'form_fields': '/labTemplate/report/correction/getFormFieldsByReportId',
+    'fill_form_data': '/labTemplate/report/correction/getFillFormDataById',
 }
 LOCAL_ZONE = timezone(timedelta(hours=8))
 PENDING_STATUSES = {'0', '1', '2', '5'}
@@ -365,6 +367,8 @@ ENDPOINT_LABELS = {
     'children': '组合报告列表',
     'instructions': '作业说明',
     'edit_form': '表单入口',
+    'form_fields': '表单结构',
+    'fill_form_data': '已填表单',
 }
 
 
@@ -558,6 +562,378 @@ def _files(raw, origin, role):
             entry['size'] = item['fileSize']
         result.append(entry)
     return result
+
+
+def _office_form_schema(context, edit_url, *, origin=''):
+    """Fetch live office.chaoxing.com form schema and layoutInfo for type=1 reports."""
+    if not edit_url or not edit_url.startswith(('http://', 'https://')):
+        return None
+    parsed = urlsplit(edit_url)
+    if 'office.chaoxing.com' not in (parsed.hostname or '').lower():
+        return None
+    q_pairs = parse_qs(parsed.query, keep_blank_values=True)
+    flat_qs = {k: v[0] for k, v in q_pairs.items() if v}
+    headers = {'Accept': 'application/json', 'Referer': edit_url}
+    if '/fore/preview' in parsed.path.lower():
+        api_url = 'https://office.chaoxing.com/data/apps/forms/fore/form/info/preview?' + urlencode(flat_qs)
+        resp = context.request.get(api_url, headers=headers, timeout=10000, fail_on_status_code=False)
+        try:
+            payload = resp.json() if resp.status == 200 else {}
+        finally:
+            dispose_response(resp)
+        data = (payload or {}).get('data') or {}
+        form_data = (data.get('formsUser') or {}).get('formData')
+        layout_info = (data.get('forms') or {}).get('layoutInfo')
+        if isinstance(form_data, list):
+            return {'items': form_data, 'layout_info': layout_info if isinstance(layout_info, dict) else None}
+        return None
+    if '/fore/apply' in parsed.path.lower():
+        if 'id' in flat_qs and 'formId' not in flat_qs:
+            flat_qs['formId'] = flat_qs['id']
+        api_url = 'https://office.chaoxing.com/data/web/apps/forms/fore/user/info?' + urlencode(flat_qs)
+        resp = context.request.get(api_url, headers=headers, timeout=10000, fail_on_status_code=False)
+        try:
+            payload = resp.json() if resp.status == 200 else {}
+        finally:
+            dispose_response(resp)
+        forms = ((payload or {}).get('data') or {}).get('forms') or {}
+        form_cfg = forms.get('formConfig')
+        layout_info = forms.get('layoutInfo')
+        if isinstance(form_cfg, list):
+            return {'items': form_cfg, 'layout_info': layout_info if isinstance(layout_info, dict) else None}
+        return None
+    return None
+
+
+def _office_form_config(context, edit_url, *, origin=''):
+    """Backward-compatible wrapper returning formConfig / formData list."""
+    schema = _office_form_schema(context, edit_url, origin=origin)
+    return schema.get('items') if isinstance(schema, dict) else None
+
+
+def _parse_field_config_fallback(raw_fields):
+    """Parse getFormFieldsByReportId.fieldConfig JSON string as fallback."""
+    if not isinstance(raw_fields, dict):
+        return []
+    fc = raw_fields.get('fieldConfig')
+    if isinstance(fc, str):
+        try:
+            fc = json.loads(fc)
+            if isinstance(fc, str):
+                fc = json.loads(fc)
+        except ValueError:
+            return []
+    return fc if isinstance(fc, list) else []
+
+
+def _office_field_text_value(values):
+    if isinstance(values, list):
+        parts = []
+        for v in values:
+            if isinstance(v, dict):
+                txt = v.get('content') or v.get('val') or v.get('uname') or v.get('name') or ''
+                if txt and str(txt).strip():
+                    parts.append(str(txt).strip())
+            elif v is not None and str(v).strip():
+                parts.append(str(v).strip())
+        return '\n'.join(parts).strip()
+    if isinstance(values, dict):
+        return str(values.get('content') or values.get('val') or values.get('uname') or values.get('name') or '').strip()
+    return str(values or '').strip()
+
+
+def _office_field_files(values, origin, role):
+    if not isinstance(values, list):
+        return []
+    out = []
+    for v in values:
+        if not isinstance(v, dict):
+            continue
+        name = str(v.get('name') or v.get('fileName') or '附件').strip()
+        f_url = str(v.get('fileUrl') or v.get('url') or '').strip()
+        if not f_url and v.get('objectId'):
+            f_url = f'https://pan-yz.chaoxing.com/download/downloadfile?objectid={v["objectId"]}'
+        if not f_url:
+            f_url = _file_url(v.get('filePath') or v.get('path'), origin) or ''
+        if not f_url:
+            continue
+        entry = {'name': name, 'url': f_url, 'role': role}
+        if v.get('byteSize') not in (None, ''):
+            try:
+                entry['size'] = int(v['byteSize'])
+            except (TypeError, ValueError):
+                pass
+        if v.get('objectId'):
+            entry['object_id'] = str(v['objectId'])
+        out.append(entry)
+    return out
+
+
+def _build_type1_form_bundle(report_id, details, form_items, defaults, fill_form_data, origin, *, layout_info=None):
+    """Convert office.chaoxing.com / fieldConfig schema into instructions, attachments, questions & form_layout."""
+    default_by_alias = {}
+    default_by_id = {}
+    if isinstance(defaults, list):
+        for d in defaults:
+            if isinstance(d, dict):
+                if d.get('alias'):
+                    default_by_alias[str(d['alias'])] = d
+                if d.get('id') is not None:
+                    default_by_id[str(d['id'])] = d
+    saved_by_id = {}
+    if isinstance(fill_form_data, dict):
+        stu_ans = fill_form_data.get('studentAnswer') or fill_form_data
+        fd = stu_ans.get('formData') if isinstance(stu_ans, dict) else None
+        if isinstance(fd, list):
+            for s in fd:
+                if isinstance(s, dict) and s.get('id') is not None:
+                    saved_by_id[str(s['id'])] = s
+
+    instr_text_parts = []
+    instr_html_parts = []
+    rollback = str(details.get('rollback_reason') or '').strip()
+    if str(details.get('status_code')) == '5' and rollback:
+        instr_text_parts.append(f'退回重做原因：{rollback}')
+        instr_html_parts.append(f'<p><strong>退回重做原因：</strong>{html.escape(rollback)}</p>')
+
+    teacher_attachments = []
+    student_attachments = []
+    questions = []
+    form_fields_summary = []
+    node_by_id = {}
+    ordered_visible_ids = []
+    field_styles = (layout_info.get('formConfigFieldStyle') or {}) if isinstance(layout_info, dict) else {}
+
+    for item in form_items or []:
+        if not isinstance(item, dict):
+            continue
+        fid_num = item.get('id')
+        compt = str(item.get('compt') or '').strip().lower()
+        alias = str(item.get('alias') or '').strip()
+        f0 = (item.get('fields') or [{}])[0] if isinstance(item.get('fields'), list) and item.get('fields') else {}
+        label = str(f0.get('label') or item.get('label') or item.get('title') or alias or f'字段 {fid_num}').strip()
+        editable = bool(f0.get('editable'))
+        visible = f0.get('visible', True) is not False and item.get('isShow', True) is not False
+
+        if not visible and not editable:
+            continue
+
+        # Merge saved values or precast defaults
+        values = f0.get('values')
+        if not values and str(fid_num) in saved_by_id:
+            sf0 = (saved_by_id[str(fid_num)].get('fields') or [{}])[0]
+            values = sf0.get('values')
+        if not values and alias in default_by_alias:
+            values = default_by_alias[alias].get('val')
+        elif not values and str(fid_num) in default_by_id:
+            values = default_by_id[str(fid_num)].get('val')
+
+        form_fields_summary.append({'id': fid_num, 'alias': alias, 'label': label, 'compt': compt, 'editable': editable})
+        fid_str = str(fid_num) if fid_num is not None else ''
+        style_entry = field_styles.get(fid_str) if isinstance(field_styles.get(fid_str), dict) else (item.get('style') if isinstance(item.get('style'), dict) else {})
+        layout_pair = style_entry.get('layout') if isinstance(style_entry.get('layout'), list) else []
+        col_div = layout_pair[1] if len(layout_pair) >= 2 else 1
+        cols = int(col_div) if isinstance(col_div, int) and 1 <= col_div <= 4 else 1
+
+        if not editable:
+            if compt == 'captiontext':
+                tip_html = str(((f0.get('tip') or {}).get('text') or '')).strip()
+                tip_plain = dom.clean_text(dom.parse(tip_html)).strip() if tip_html else ''
+                if tip_plain:
+                    instr_text_parts.append(tip_plain)
+                    safe_tip_html = dom.safe_html(dom.parse(tip_html))
+                    instr_html_parts.append(f'<div>{safe_tip_html}</div>')
+                    if fid_str:
+                        node_by_id[fid_str] = {'kind': 'caption', 'id': fid_str, 'html': safe_tip_html, 'text': tip_plain, 'cols': cols}
+                        ordered_visible_ids.append(fid_str)
+            elif compt == 'fileupload':
+                files = _office_field_files(values, origin, 'teacher')
+                teacher_attachments.extend(files)
+                if fid_str:
+                    node_by_id[fid_str] = {'kind': 'readonly_files', 'id': fid_str, 'label': label, 'files': files, 'cols': cols}
+                    ordered_visible_ids.append(fid_str)
+            elif compt in ('edittextarea', 'richtext', 'editinput', 'contact', 'number', 'autonumber', 'date', 'datetime'):
+                txt = _office_field_text_value(values)
+                if alias in ('reportName', 'ContentandRequirements', 'Assessmentcriteria') and txt:
+                    instr_text_parts.append(f'{label}：{txt}')
+                    instr_html_parts.append(f'<p><strong>{html.escape(label)}：</strong>{html.escape(txt)}</p>')
+                if fid_str:
+                    if compt in ('edittextarea', 'richtext'):
+                        rich_html = dom.safe_html(dom.parse(txt)) if ('<' in txt and compt == 'richtext') else ''
+                        node_by_id[fid_str] = {'kind': 'readonly_textarea', 'id': fid_str, 'label': label, 'value': txt, 'html': rich_html, 'cols': cols}
+                    else:
+                        node_by_id[fid_str] = {'kind': 'readonly_input', 'id': fid_str, 'compt': compt, 'label': label, 'value': txt, 'cols': cols}
+                    ordered_visible_ids.append(fid_str)
+            continue
+
+        # Editable control -> convert to native assistant question
+        tip_obj = f0.get('tip') if isinstance(f0.get('tip'), dict) else {}
+        tip_text = dom.clean_text(dom.parse(str(tip_obj.get('text') or ''))).strip() if tip_obj.get('text') else ''
+        placeholder = str(((f0.get('inputTip') or {}).get('placeholder') or '')).strip()
+        existing_text = _office_field_text_value(values)
+        plain_existing = dom.clean_text(dom.parse(existing_text)).strip() if (existing_text and compt in ('richtext', 'edittextarea', 'editinput')) else ''
+        existing_files = _office_field_files(values, origin, 'student')
+        if existing_files:
+            student_attachments.extend(existing_files)
+
+        qid = f'lab-{report_id}-f{fid_num}'
+        q_desc_lines = [label]
+        if tip_text:
+            q_desc_lines.append(tip_text)
+        elif placeholder:
+            q_desc_lines.append(placeholder)
+        if plain_existing:
+            q_desc_lines.append(f'平台当前已保存内容：{plain_existing[:300]}')
+        q_text = '\n'.join(q_desc_lines)
+        q_html = '<p><strong>' + html.escape(label) + '</strong></p>'
+        if tip_text:
+            q_html += '<p>' + html.escape(tip_text) + '</p>'
+        if plain_existing:
+            q_html += '<p style="color:#666">平台当前已保存：' + html.escape(plain_existing[:300]) + '</p>'
+
+        lab_meta = {
+            'kind': 'office_form',
+            'report_type': '1',
+            'report_id': str(report_id),
+            'field_id': str(fid_num),
+            'compt': compt,
+            'alias': alias,
+            'label': label,
+            'allow_images': compt == 'richtext',
+            'max_bytes': 50 * 1024 * 1024,
+        }
+
+        if compt in ('fileupload', 'imageupload', 'imgupload'):
+            is_img = 'image' in compt or 'img' in compt
+            if is_img:
+                lab_meta['accept'] = ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp']
+            q_type = 'upload'
+            q_item = {
+                'id': qid, 'source_kind': SOURCE_KIND, 'type': q_type, 'type_code': '',
+                'label': '图片上传' if is_img else dom.TYPE_LABELS['upload'],
+                'text': q_text, 'html': q_html, 'options': [], 'blank_names': [], 'blank_count': 0,
+            }
+        elif compt in ('radiobutton', 'selectbox', 'imageradiobutton', 'checkbox', 'multiselect'):
+            raw_opts = f0.get('options') or f0.get('optionList') or []
+            opts = []
+            for idx, opt in enumerate(raw_opts):
+                if isinstance(opt, dict):
+                    oval = str(opt.get('val') or opt.get('value') or opt.get('label') or idx)
+                    otxt = str(opt.get('label') or opt.get('text') or oval)
+                else:
+                    oval = otxt = str(opt)
+                opts.append({'value': oval, 'text': otxt, 'html': html.escape(otxt)})
+            q_type = 'multiple' if compt in ('checkbox', 'multiselect') else 'single'
+            q_item = {
+                'id': qid, 'source_kind': SOURCE_KIND, 'type': q_type, 'type_code': '',
+                'label': dom.TYPE_LABELS[q_type], 'text': q_text, 'html': q_html,
+                'options': opts, 'blank_names': [], 'blank_count': 0,
+            }
+        elif compt in ('detailcombox', 'table'):
+            cols = []
+            for sub in (item.get('children') or f0.get('children') or []):
+                if isinstance(sub, dict):
+                    sf0 = (sub.get('fields') or [{}])[0] if sub.get('fields') else {}
+                    clabel = str(sf0.get('label') or sub.get('label') or sub.get('alias') or f'列{len(cols)+1}').strip()
+                    cols.append({'id': str(sub.get('id') or len(cols) + 1), 'label': clabel})
+            if not cols:
+                cols = [{'id': '1', 'label': '内容'}]
+            lab_meta['columns'] = cols
+            q_item = {
+                'id': qid, 'source_kind': SOURCE_KIND, 'type': 'table', 'type_code': '',
+                'label': '表格填写', 'text': q_text, 'html': q_html, 'columns': cols,
+                'options': [], 'blank_names': [], 'blank_count': 0,
+            }
+        elif compt in ('editinput', 'number', 'autonumber', 'date', 'datetime'):
+            q_item = {
+                'id': qid, 'source_kind': SOURCE_KIND, 'type': 'blank', 'type_code': '',
+                'label': dom.TYPE_LABELS['blank'], 'text': q_text, 'html': q_html,
+                'options': [], 'blank_names': [f'field_{fid_num}'], 'blank_count': 1,
+            }
+        else:
+            # richtext / edittextarea -> essay
+            q_item = {
+                'id': qid, 'source_kind': SOURCE_KIND, 'type': 'essay', 'type_code': '',
+                'label': '报告内容' if compt == 'richtext' else dom.TYPE_LABELS['essay'],
+                'text': q_text, 'html': q_html, 'options': [], 'blank_names': [], 'blank_count': 0,
+            }
+
+        sig_src = {'id': qid, 'compt': compt, 'label': label, 'alias': alias, 'type': q_item['type']}
+        q_item['signature'] = hashlib.sha256(json.dumps(sig_src, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:24]
+        q_item['lab_field'] = lab_meta
+        questions.append(q_item)
+        if fid_str:
+            node_by_id[fid_str] = {
+                'kind': 'question', 'id': fid_str, 'question_id': qid, 'compt': compt,
+                'label': label, 'tip': tip_text or placeholder, 'cols': cols,
+                'online_text': plain_existing[:300] if plain_existing else '',
+                'online_files': existing_files,
+            }
+            ordered_visible_ids.append(fid_str)
+
+    # Assemble original form_layout following layoutInfo.mainFieldsOrder & layoutConfig tables
+    placed = set()
+    tables_by_id = {}
+    if isinstance(layout_info, dict):
+        for tbl in layout_info.get('layoutConfig') or []:
+            if not isinstance(tbl, dict) or tbl.get('compt') != 'table' or not tbl.get('id'):
+                continue
+            rows_out = []
+            for row_cells in tbl.get('children') or []:
+                if not isinstance(row_cells, list):
+                    continue
+                cells_out = []
+                for cell in row_cells:
+                    if not isinstance(cell, dict) or cell.get('isShow', True) is False:
+                        continue
+                    colspan = int(cell.get('colspan') or 0)
+                    rowspan = int(cell.get('rowspan') or 1)
+                    if colspan <= 0:
+                        continue
+                    cell_children = []
+                    for ch in cell.get('children') or []:
+                        if isinstance(ch, dict) and ch.get('id') is not None:
+                            cid = str(ch['id'])
+                            if cid in node_by_id:
+                                cell_children.append(node_by_id[cid])
+                                placed.add(cid)
+                    if cell_children:
+                        cells_out.append({'colspan': colspan, 'rowspan': max(1, rowspan), 'children': cell_children})
+                if cells_out:
+                    rows_out.append(cells_out)
+            if rows_out:
+                tbl_style = tbl.get('style') if isinstance(tbl.get('style'), dict) else {}
+                col_widths = tbl_style.get('colWidths') if isinstance(tbl_style.get('colWidths'), list) else []
+                grid_line = tbl_style.get('gridLine') if isinstance(tbl_style.get('gridLine'), dict) else {}
+                tables_by_id[str(tbl['id'])] = {
+                    'kind': 'table', 'id': str(tbl['id']),
+                    'col_count': max(1, len(col_widths) or sum(c['colspan'] for c in rows_out[0])),
+                    'bordered': bool(grid_line.get('show', 1)),
+                    'rows': rows_out,
+                }
+
+    form_layout = []
+    for tok in ((layout_info.get('mainFieldsOrder') or []) if isinstance(layout_info, dict) else []):
+        tkey = str(tok)
+        if tkey in tables_by_id:
+            form_layout.append(tables_by_id[tkey])
+        elif tkey in node_by_id and tkey not in placed:
+            placed.add(tkey)
+            form_layout.append(node_by_id[tkey])
+    for fid_str in ordered_visible_ids:
+        if fid_str not in placed and fid_str in node_by_id:
+            placed.add(fid_str)
+            form_layout.append(node_by_id[fid_str])
+
+    return {
+        'instructions_text': '\n\n'.join(instr_text_parts),
+        'instructions_html': ''.join(instr_html_parts),
+        'teacher_attachments': teacher_attachments,
+        'student_attachments': student_attachments,
+        'questions': questions,
+        'form_fields': form_fields_summary,
+        'form_layout': form_layout,
+    }
 
 
 def _upload_question(report_id, upload_type):
@@ -816,9 +1192,14 @@ def read_report(context, record):
     """
     target = _record_target(record)
     concurrent = http_pool.supports_concurrency(context)
-    hint_type = str((record.get('lab_report') or {}).get('type') or '')
+    hint_details = record.get('lab_report') or {}
+    hint_type = str(hint_details.get('type') or '')
+    hint_bind = _identifier(hint_details.get('bind_form_id')) if hint_type == '1' else ''
+    hint_fill = _identifier(hint_details.get('fill_id')) if hint_type == '1' else ''
+    hint_edit_url = str(hint_details.get('edit_form_url') or '').strip() if hint_type == '1' else ''
+    f_pre_ff = f_pre_ffd = f_pre_eu = f_pre_office = None
     if concurrent:
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             f_report = pool.submit(_get, context, target['origin'], 'report', {'id': target['report_id'], 'deptId': target['fid']})
             f_fill = pool.submit(_get, context, target['origin'], 'fill', {'reportId': target['report_id'], 'deptId': target['fid']})
             f_instr = (
@@ -830,6 +1211,38 @@ def read_report(context, record):
                 pool.submit(_get, context, target['origin'], 'children', {'reportId': target['report_id'], 'deptId': target['fid']})
                 if hint_type == '3' else None
             )
+            if hint_type == '1' and hint_bind:
+                def _pre_ff():
+                    try:
+                        return _get(context, target['origin'], 'form_fields', {'reportId': target['report_id'], 'deptId': target['fid']})
+                    except Exception:
+                        return None
+                def _pre_ffd():
+                    try:
+                        return _get(context, target['origin'], 'fill_form_data', {'fillId': hint_fill, 'deptId': target['fid']})
+                    except Exception:
+                        return None
+                def _pre_eu():
+                    try:
+                        res = _get(context, target['origin'], 'edit_form', {
+                            'formId': hint_bind, 'fillId': hint_fill or 0, 'deptId': target['fid'],
+                        })
+                        if isinstance(res, str):
+                            return res.strip()
+                        if isinstance(res, dict) and res.get('url'):
+                            return str(res['url']).strip()
+                    except Exception:
+                        return ''
+                    return ''
+                def _pre_office():
+                    try:
+                        return _office_form_schema(context, hint_edit_url, origin=target['origin'])
+                    except Exception:
+                        return None
+                f_pre_ff = pool.submit(_pre_ff)
+                f_pre_ffd = pool.submit(_pre_ffd) if hint_fill else None
+                f_pre_eu = pool.submit(_pre_eu) if not hint_edit_url else None
+                f_pre_office = pool.submit(_pre_office) if hint_edit_url else None
             data = f_report.result()
             if not isinstance(data, dict):
                 raise RuntimeError('作业详情结构无法识别，已有内容已保留')
@@ -918,7 +1331,154 @@ def read_report(context, record):
                                     group_mode=details.get('group_mode'), report_type=details.get('type'))
     candidate['answer_url'] = candidate['entry_url']
     warnings = []
-    if str(details.get('type')) in {'1', '2'}:
+    type1_bundle = None
+    if str(details.get('type')) == '1':
+        bind_form_id = _identifier(data.get('bindFormId') or fill.get('bindFormId') or details.get('bind_form_id'))
+        fill_id = _identifier(fill.get('id') or fill.get('fillId') or details.get('fill_id'))
+        if bind_form_id:
+            details['bind_form_id'] = bind_form_id
+        if fill_id:
+            details['fill_id'] = fill_id
+        raw_fields_cfg = []
+        fill_form_data = None
+        edit_url = ''
+        office_items = None
+        office_layout_info = None
+        defaults = None
+        try:
+            if f_instr is not None:
+                defaults = f_instr.result()
+        except Exception:
+            defaults = None
+
+        def _safe_form_fields():
+            try:
+                return _get(context, target['origin'], 'form_fields', {'reportId': target['report_id'], 'deptId': target['fid']})
+            except Exception:
+                return None
+
+        def _safe_fill_form_data():
+            if not fill_id:
+                return None
+            try:
+                return _get(context, target['origin'], 'fill_form_data', {'fillId': fill_id, 'deptId': target['fid']})
+            except Exception:
+                return None
+
+        def _safe_edit_url():
+            if not bind_form_id:
+                return ''
+            try:
+                res = _get(context, target['origin'], 'edit_form', {
+                    'formId': bind_form_id, 'fillId': fill_id or 0, 'deptId': target['fid'],
+                })
+                if isinstance(res, str):
+                    return res.strip()
+                if isinstance(res, dict) and res.get('url'):
+                    return str(res['url']).strip()
+            except Exception:
+                return ''
+            return ''
+
+        if bind_form_id and concurrent:
+            reuse_bind = (bind_form_id == hint_bind)
+            reuse_fill = (fill_id == hint_fill)
+            need_ff = not (reuse_bind and f_pre_ff is not None)
+            need_ffd = bool(fill_id) and not (reuse_fill and f_pre_ffd is not None)
+            need_eu = not (reuse_bind and reuse_fill and (hint_edit_url or f_pre_eu is not None))
+            if defaults is None or need_ff or need_ffd or need_eu:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    f_defaults = pool.submit(_get, context, target['origin'], 'instructions', {
+                        'reportId': target['report_id'], 'deptId': target['fid'], 'isTemplateAnswer': 'false'}) if defaults is None else None
+                    f_ff = pool.submit(_safe_form_fields) if need_ff else f_pre_ff
+                    f_ffd = pool.submit(_safe_fill_form_data) if need_ffd else f_pre_ffd
+                    f_eu = pool.submit(_safe_edit_url) if need_eu else f_pre_eu
+                    if f_defaults is not None:
+                        try:
+                            defaults = f_defaults.result()
+                        except Exception:
+                            pass
+                    raw_fields_resp = f_ff.result() if f_ff is not None else None
+                    fill_form_data = f_ffd.result() if f_ffd is not None else None
+                    edit_url = f_eu.result() if f_eu is not None else hint_edit_url
+            else:
+                raw_fields_resp = f_pre_ff.result() if f_pre_ff is not None else None
+                fill_form_data = f_pre_ffd.result() if f_pre_ffd is not None else None
+                edit_url = hint_edit_url or (f_pre_eu.result() if f_pre_eu is not None else '')
+        else:
+            if defaults is None:
+                try:
+                    defaults = _get(context, target['origin'], 'instructions', {
+                        'reportId': target['report_id'], 'deptId': target['fid'], 'isTemplateAnswer': 'false'})
+                except Exception:
+                    pass
+            if bind_form_id:
+                raw_fields_resp = _safe_form_fields()
+                fill_form_data = _safe_fill_form_data()
+                edit_url = _safe_edit_url()
+            else:
+                raw_fields_resp = None
+                fill_form_data = None
+                edit_url = ''
+
+        if edit_url:
+            details['edit_form_url'] = edit_url
+            office_schema = None
+            if f_pre_office is not None and edit_url == hint_edit_url:
+                try:
+                    office_schema = f_pre_office.result()
+                except Exception:
+                    office_schema = None
+            if office_schema is None:
+                try:
+                    office_schema = _office_form_schema(context, edit_url, origin=target['origin'])
+                except Exception:
+                    office_schema = None
+            if isinstance(office_schema, dict):
+                office_items = office_schema.get('items')
+                office_layout_info = office_schema.get('layout_info')
+            elif isinstance(office_schema, list):
+                office_items = office_schema
+        if not office_items:
+            raw_fields_cfg = _parse_field_config_fallback(raw_fields_resp)
+        schema_items = office_items if office_items else raw_fields_cfg
+        if defaults is not None:
+            try:
+                form_fields = _extract_form_fields(defaults)
+                if form_fields:
+                    details['form_fields'] = form_fields
+                    candidate['form_fields'] = form_fields
+                instructions = _form_prefill_instructions(defaults)
+                if instructions is not None:
+                    details['instructions_source'] = 'form_prefill'
+                    details['instructions_read_at'] = details['read_at']
+                    candidate.update(instructions)
+                    if not instructions['instructions_text'] and not schema_items:
+                        warnings.append('表单预填说明为空，具体作业要求请在原网页或课程资料中核对')
+                elif record.get('instructions_text') or record.get('instructions_html'):
+                    warnings.append('表单预填说明尚未返回，已保留上次读取的说明，请在原网页核对')
+            except (RuntimeError, ValueError):
+                warnings.append('表单预填说明尚未更新，已保留上次读取的说明，请在原网页核对')
+        if schema_items:
+            type1_bundle = _build_type1_form_bundle(
+                target['report_id'], details, schema_items, defaults, fill_form_data,
+                target['origin'], layout_info=office_layout_info,
+            )
+            if type1_bundle['form_fields']:
+                details['form_fields'] = type1_bundle['form_fields']
+                candidate['form_fields'] = type1_bundle['form_fields']
+            if type1_bundle.get('form_layout'):
+                details['form_layout'] = type1_bundle['form_layout']
+                candidate['form_layout'] = type1_bundle['form_layout']
+            if type1_bundle['instructions_text']:
+                details['instructions_source'] = 'office_form'
+                details['instructions_read_at'] = details['read_at']
+                details['requirements_verified'] = True
+                candidate['instructions_text'] = type1_bundle['instructions_text']
+                candidate['instructions_html'] = type1_bundle['instructions_html']
+            if type1_bundle['teacher_attachments']:
+                candidate['attachments'] = list(candidate.get('attachments') or []) + type1_bundle['teacher_attachments']
+    elif str(details.get('type')) == '2':
         try:
             defaults = f_instr.result() if f_instr is not None else _get(context, target['origin'], 'instructions', {
                 'reportId': target['report_id'], 'deptId': target['fid'], 'isTemplateAnswer': 'false'})
@@ -936,8 +1496,6 @@ def read_report(context, record):
             elif record.get('instructions_text') or record.get('instructions_html'):
                 warnings.append('表单预填说明尚未返回，已保留上次读取的说明，请在原网页核对')
         except (RuntimeError, ValueError):
-            # Optional default data must not suppress a verified current status
-            # or erase cached requirements when only this request fails.
             warnings.append('表单预填说明尚未更新，已保留上次读取的说明，请在原网页核对')
     if not candidate.get('instructions_text'):
         detail_instructions = _extract_detail_instructions(data, fill)
@@ -950,29 +1508,37 @@ def read_report(context, record):
     if template_files:
         candidate['attachments'] = template_files
     details['attachments_verified'] = True
-    required_file_field = {'1': 'uploadImages', '2': 'currUploadFiles'}.get(str(details.get('upload_type'))) \
-        if str(details.get('type')) == '2' else None
-    for name, keys, role in [('student_attachments', ('currUploadFiles', 'uploadImages'), 'student'),
-                             ('review_attachments', ('correctionFiles',), 'review')]:
-        present = [key for key in keys if key in fill]
-        if name == 'student_attachments' and (not present or (required_file_field and required_file_field not in fill)):
-            # A partial status response is not proof that the upload control is
-            # empty. Preserve its snapshot and refuse a potentially destructive
-            # fill until the current control's field is explicitly returned.
-            details['attachments_verified'] = False
-            warnings.append('当前已上传文件尚未核实，已保留上次读取的附件，请刷新后再填入')
-            continue
-        if name == 'review_attachments' and not present:
-            if details.get(name):
-                warnings.append('批阅附件尚未更新，已保留上次读取的附件')
-            continue
-        try:
-            details[name] = [file for key in present for file in _files(fill[key], target['origin'], role)]
-        except ValueError as exc:
-            # Keep the previous attachment list when one part cannot be decoded.
-            warnings.append(str(exc) + '，已保留上次读取的附件')
-            if name == 'student_attachments':
+    if str(details.get('type')) == '1' and type1_bundle is not None:
+        details['student_attachments'] = list(type1_bundle.get('student_attachments') or [])
+        if 'correctionFiles' in fill:
+            try:
+                details['review_attachments'] = _files(fill['correctionFiles'], target['origin'], 'review')
+            except ValueError as exc:
+                warnings.append(str(exc) + '，已保留上次读取的附件')
+    else:
+        required_file_field = {'1': 'uploadImages', '2': 'currUploadFiles'}.get(str(details.get('upload_type'))) \
+            if str(details.get('type')) == '2' else None
+        for name, keys, role in [('student_attachments', ('currUploadFiles', 'uploadImages'), 'student'),
+                                 ('review_attachments', ('correctionFiles',), 'review')]:
+            present = [key for key in keys if key in fill]
+            if name == 'student_attachments' and (not present or (required_file_field and required_file_field not in fill)):
+                # A partial status response is not proof that the upload control is
+                # empty. Preserve its snapshot and refuse a potentially destructive
+                # fill until the current control's field is explicitly returned.
                 details['attachments_verified'] = False
+                warnings.append('当前已上传文件尚未核实，已保留上次读取的附件，请刷新后再填入')
+                continue
+            if name == 'review_attachments' and not present:
+                if details.get(name):
+                    warnings.append('批阅附件尚未更新，已保留上次读取的附件')
+                continue
+            try:
+                details[name] = [file for key in present for file in _files(fill[key], target['origin'], role)]
+            except ValueError as exc:
+                # Keep the previous attachment list when one part cannot be decoded.
+                warnings.append(str(exc) + '，已保留上次读取的附件')
+                if name == 'student_attachments':
+                    details['attachments_verified'] = False
     if str(details.get('type')) == '3':
         sub = f_child.result() if f_child is not None else _get(context, target['origin'], 'children', {'reportId': target['report_id'], 'deptId': target['fid']})
         details['child_reports'] = _children(sub, target, details.get('course_id', ''))
@@ -992,6 +1558,12 @@ def read_report(context, record):
                          content_last_read=details['read_at'], content_entry_checked=candidate['entry_url'])
         if not details['requirements_verified']:
             warnings.append('已识别上传字段；具体实验要求和模板请在原网页核对')
+    elif str(details.get('type')) == '1' and type1_bundle and type1_bundle.get('questions'):
+        qs = type1_bundle['questions']
+        req_text = type1_bundle.get('instructions_text') or '\n\n'.join(q['text'] for q in qs)
+        candidate.update(questions=qs, question_count=len(qs), requirements=req_text,
+                         content_complete=True, content_status='ready',
+                         content_last_read=details['read_at'], content_entry_checked=candidate['entry_url'])
     elif str(details.get('type')) == '1' and details.get('form_fields'):
         candidate['content_status'] = '已读取在线表单字段列表，请前往学习通填写并提交'
         candidate['content_last_read'] = details['read_at']
@@ -1008,11 +1580,13 @@ def read_report_extras(context, record, *, docs_dir=None):
     patch = {}
     details = dict(record.get('lab_report') or {})
     target_ok = identity(details.get('origin'), details.get('fid'), details.get('report_id'))
-    if target_ok and str(details.get('type')) == '1':
+    if target_ok and str(details.get('type')) == '1' and not details.get('edit_form_url'):
+        bind_form_id = _identifier(details.get('bind_form_id'))
+        fill_id = _identifier(details.get('fill_id'))
+        params = {'formId': bind_form_id, 'fillId': fill_id or 0, 'deptId': details['fid']} if bind_form_id else {
+            'reportId': details['report_id'], 'deptId': details['fid']}
         try:
-            edit_form = _get(context, details['origin'], 'edit_form', {
-                'reportId': details['report_id'], 'deptId': details['fid'],
-            })
+            edit_form = _get(context, details['origin'], 'edit_form', params)
             if isinstance(edit_form, str) and edit_form.strip():
                 details['edit_form_url'] = edit_form.strip()
                 patch['lab_report'] = details
@@ -1031,3 +1605,6 @@ def read_report_extras(context, record, *, docs_dir=None):
     except Exception:
         pass
     return patch
+
+
+_DEFAULT_READ_REPORT_EXTRAS = read_report_extras

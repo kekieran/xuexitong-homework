@@ -19,6 +19,7 @@ SUMMARY_FIELDS = frozenset(('key', 'title', 'course', 'status', 'availability',
     'source_notice_ids', 'entry_url', 'answer_url', 'work_url', 'list_url',
     'metadata_checked_at', 'status_checked_at', 'notice_sent', 'local_settings',
     'group', 'history_cleaned_at', 'source_kind', 'published_at', 'lab_report',
+    'overdue_probe_deadline', 'overdue_probed_at',
     'draft_snapshot', 'past_semester', 'past_semester_at'))
 
 
@@ -28,7 +29,8 @@ def summary(record):
         result['lab_report'] = {key: value for key, value in result['lab_report'].items()
             if key in {'origin', 'fid', 'report_id', 'type', 'upload_type', 'course_id', 'belong_type',
                        'is_virtual', 'group_mode', 'status_code', 'status_label', 'read_at',
-                       'allow_makeup', 'total_score', 'resubmit_limit', 'rollback_reason', 'notice_mooc_class_ids'}}
+                       'allow_makeup', 'total_score', 'resubmit_limit', 'rollback_reason', 'notice_mooc_class_ids',
+                       'bind_form_id', 'fill_id', 'edit_form_url'}}
     return result
 
 

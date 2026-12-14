@@ -7,6 +7,9 @@ the user-requested editor may run the platform's normal viewed-state handlers.
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import html as html_lib
+import json
 import mimetypes
 from pathlib import Path
 import time
@@ -64,7 +67,8 @@ def _page_matches(record, url):
 
 def _supported(record):
     details = record.get('lab_report') or {}
-    return (record.get('source_kind') == lab.SOURCE_KIND and str(details.get('type')) == '2'
+    return (record.get('source_kind') == lab.SOURCE_KIND
+            and str(details.get('type')) in {'1', '2'}
             and str(details.get('belong_type', details.get('belongType', '0'))) != '1'
             and not details.get('is_virtual')
             and not details.get('child_reports'))
@@ -260,6 +264,240 @@ def open_assignment(key):
                 backend.close_context(context)
 
 
+def _has_any_draft_content(answers):
+    if not isinstance(answers, dict):
+        return False
+    for val in answers.values():
+        if not isinstance(val, dict):
+            continue
+        if val.get('files'):
+            return True
+        v = val.get('value')
+        if isinstance(v, list) and any(str(x).strip() if not isinstance(x, list) else any(str(c).strip() for c in x) for x in v):
+            return True
+        if v is not None and str(v).strip():
+            return True
+    return False
+
+
+def _fill_type1_office_form(page, context, fresh, questions, answers, local_files, *, submit=False):
+    """Open office.chaoxing.com edit/apply page via precast POST and fill all editable fields."""
+    details = fresh.get('lab_report') or {}
+    origin = details.get('origin') or lab.DEFAULT_ORIGIN
+    fid = details.get('fid') or lab.DEFAULT_FID
+    report_id = details.get('report_id')
+    bind_form_id = details.get('bind_form_id')
+    fill_id = details.get('fill_id') or 0
+    if not bind_form_id:
+        raise RuntimeError('缺少在线表单标识（bindFormId），请在原网页完成。')
+    edit_res = lab._get(context, origin, 'edit_form', {
+        'formId': bind_form_id, 'fillId': fill_id, 'deptId': fid,
+    })
+    edit_url = edit_res if isinstance(edit_res, str) else (edit_res.get('url') if isinstance(edit_res, dict) else '')
+    edit_url = str(edit_url or '').strip()
+    if not edit_url.startswith(('http://', 'https://')):
+        raise RuntimeError('未能获取在线表单地址，请在原网页完成。')
+    try:
+        defaults = lab._get(context, origin, 'instructions', {
+            'reportId': report_id, 'deptId': fid, 'isTemplateAnswer': 'false',
+        })
+    except Exception:
+        defaults = []
+
+    # Open lab host first or submit precast POST directly on blank/lab page so origin cookies apply.
+    page.goto(origin + '/lab/', wait_until='domcontentloaded', timeout=20000)
+    precast_json = json.dumps({'data': defaults if isinstance(defaults, list) else []}, ensure_ascii=False)
+    page.evaluate(
+        """([actionUrl, precastValue]) => {
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = actionUrl;
+            const ta = document.createElement('textarea');
+            ta.name = 'precast';
+            ta.value = precastValue;
+            form.appendChild(ta);
+            document.body.appendChild(form);
+            form.submit();
+        }""",
+        [edit_url, precast_json],
+    )
+    page.wait_for_load_state('domcontentloaded', timeout=25000)
+    # Wait for office.chaoxing.com Vue form container
+    page.locator('.form-item, .el-form-item, .preview-content, [data-compt], .submit-btn, button').first.wait_for(
+        state='attached', timeout=15000
+    )
+    time.sleep(0.8)
+
+    # If landed on preview page with an edit button ("编辑" / "修改"), switch to editable state.
+    if '/fore/preview' in (page.url or '').lower():
+        for btn_text in ('修改', '编辑', '重新填写'):
+            edit_btn = page.locator(f'button:has-text("{btn_text}"), a:has-text("{btn_text}")').first
+            try:
+                if edit_btn.count() and edit_btn.is_visible():
+                    edit_btn.click()
+                    time.sleep(0.8)
+                    break
+            except Exception:
+                pass
+
+    filled, skipped = [], []
+    for q in questions:
+        qid = str(q.get('id') or '')
+        saved = answers.get(qid)
+        if not isinstance(saved, dict):
+            skipped.append(qid)
+            continue
+        meta = q.get('lab_field') or {}
+        label = str(meta.get('label') or '').strip()
+        compt = str(meta.get('compt') or '').strip().lower()
+        val = saved.get('value') if saved.get('signature') == q.get('signature') else None
+        files = local_files.get(qid) or []
+        has_text = bool(val is not None and (
+            (isinstance(val, list) and any(str(x).strip() if not isinstance(x, list) else any(str(c).strip() for c in x) for x in val))
+            or (not isinstance(val, list) and str(val).strip())
+        ))
+        if not has_text and not files:
+            skipped.append(qid)
+            continue
+
+        did = False
+        # Locate field container on office.chaoxing.com by field label text
+        container = page.evaluate_handle(
+            """(labelText) => {
+                const items = [...document.querySelectorAll('.form-item, .el-form-item, .field-item, [class*="formItem"], [class*="compt"]')];
+                for (const el of items) {
+                    const lbl = el.querySelector('.label, .field-title, .el-form-item__label, [class*="title"], [class*="label"]');
+                    const txt = (lbl ? lbl.innerText : el.innerText || '').trim();
+                    if (txt && (txt === labelText || txt.startsWith(labelText))) return el;
+                }
+                return null;
+            }""",
+            label,
+        )
+        elem = container.as_element() if hasattr(container, 'as_element') else None
+        try:
+            if compt in ('fileupload', 'imageupload', 'imgupload') and files:
+                if elem is not None:
+                    file_inp = elem.query_selector('input[type="file"]')
+                else:
+                    file_inp = page.locator('input[type="file"]').last.element_handle()
+                if file_inp is not None:
+                    file_inp.set_input_files(files)
+                    time.sleep(1.2)
+                    did = True
+            elif compt == 'richtext':
+                text_str = str(val or '')
+                if text_str and elem is not None:
+                    html_val = ''.join(f'<p>{html_lib.escape(line)}</p>' for line in text_str.splitlines() or [''])
+                    did = bool(elem.evaluate(
+                        """(root, [plainText, htmlStr]) => {
+                            const ce = root.querySelector('[contenteditable="true"], .w-e-text, .ql-editor');
+                            if (ce) {
+                                ce.focus();
+                                ce.innerHTML = htmlStr;
+                                ce.dispatchEvent(new Event('input', {bubbles: true}));
+                                ce.dispatchEvent(new Event('change', {bubbles: true}));
+                                return true;
+                            }
+                            const ta = root.querySelector('textarea');
+                            if (ta) {
+                                ta.value = plainText;
+                                ta.dispatchEvent(new Event('input', {bubbles: true}));
+                                ta.dispatchEvent(new Event('change', {bubbles: true}));
+                                return true;
+                            }
+                            return false;
+                        }""",
+                        [text_str, html_val],
+                    ))
+                if files and elem is not None:
+                    img_inp = elem.query_selector('input[type="file"]')
+                    if img_inp is not None:
+                        img_inp.set_input_files(files)
+                        time.sleep(1.0)
+                        did = True
+            elif compt in ('edittextarea', 'editinput', 'number', 'autonumber', 'date', 'datetime'):
+                text_str = val[0] if isinstance(val, list) and val else str(val or '')
+                if elem is not None:
+                    did = bool(elem.evaluate(
+                        """(root, valueStr) => {
+                            const inp = root.querySelector('textarea, input:not([type="file"]):not([type="hidden"])');
+                            if (!inp) return false;
+                            inp.focus();
+                            inp.value = valueStr;
+                            inp.dispatchEvent(new Event('input', {bubbles: true}));
+                            inp.dispatchEvent(new Event('change', {bubbles: true}));
+                            return true;
+                        }""",
+                        str(text_str),
+                    ))
+            elif compt in ('radiobutton', 'selectbox', 'imageradiobutton', 'checkbox', 'multiselect'):
+                choices = val if isinstance(val, list) else [val]
+                choices_set = [str(c) for c in choices if str(c).strip()]
+                if elem is not None and choices_set:
+                    did = bool(elem.evaluate(
+                        """(root, targets) => {
+                            let hit = 0;
+                            const labels = root.querySelectorAll('label, .el-radio, .el-checkbox, li');
+                            for (const lb of labels) {
+                                const t = (lb.innerText || '').trim();
+                                const inp = lb.querySelector('input');
+                                const v = inp ? String(inp.value || '') : '';
+                                if (targets.includes(t) || (v && targets.includes(v))) {
+                                    lb.click();
+                                    hit++;
+                                }
+                            }
+                            return hit > 0;
+                        }""",
+                        choices_set,
+                    ))
+            elif compt in ('detailcombox', 'table') and isinstance(val, list):
+                if elem is not None:
+                    did = bool(elem.evaluate(
+                        """(root, rows) => {
+                            let filledCells = 0;
+                            const trs = [...root.querySelectorAll('tbody tr, .table-row')];
+                            rows.forEach((rowVals, rIdx) => {
+                                if (!Array.isArray(rowVals) || rIdx >= trs.length) return;
+                                const inputs = [...trs[rIdx].querySelectorAll('input:not([type="hidden"]), textarea')];
+                                rowVals.forEach((cellVal, cIdx) => {
+                                    if (cIdx < inputs.length && cellVal != null) {
+                                        inputs[cIdx].value = String(cellVal);
+                                        inputs[cIdx].dispatchEvent(new Event('input', {bubbles: true}));
+                                        inputs[cIdx].dispatchEvent(new Event('change', {bubbles: true}));
+                                        filledCells++;
+                                    }
+                                });
+                            });
+                            return filledCells > 0;
+                        }""",
+                        val,
+                    ))
+        finally:
+            try:
+                container.dispose()
+            except Exception:
+                pass
+        if did:
+            filled.append(qid)
+        else:
+            skipped.append(qid)
+
+    if submit and filled:
+        for btn_label in ('提交', '保存'):
+            sbtn = page.locator(f'button:has-text("{btn_label}")').last
+            try:
+                if sbtn.count() and sbtn.is_visible():
+                    sbtn.click()
+                    time.sleep(1.2)
+                    break
+            except Exception:
+                pass
+
+    return {'filled': filled, 'skipped': skipped, 'submitted': bool(submit and filled)}
+
+
 def fill_assignment(key):
     """Connect to the dedicated review window and leave it open afterwards."""
     import homework_fill as standard
@@ -269,13 +507,34 @@ def fill_assignment(key):
         if backend.effective_record(record).get('local_settings', {}).get('completed'):
             return {'filled': [], 'skipped': [], 'message': '此作业已在本机标记完成，请先撤销该标记再填入。'}
         answers = backend.load_draft(key).get('answers') or {}
-        if _supported(record) and (not isinstance(answers, dict) or not any(
-                isinstance(value, dict) and value.get('files') for value in answers.values())):
-            return {'filled': [], 'skipped': [], 'message': '请先添加答案附件，再前往交作业。'}
+        details = record.get('lab_report') or {}
+        report_type = str(details.get('type') or '')
+        if _supported(record):
+            if report_type == '2' and (not isinstance(answers, dict) or not any(
+                    isinstance(value, dict) and value.get('files') for value in answers.values())):
+                return {'filled': [], 'skipped': [], 'message': '请先添加答案附件，再前往交作业。'}
+            if report_type == '1' and not _has_any_draft_content(answers):
+                return {'filled': [], 'skipped': [], 'message': '请先填写报告内容或添加附件，再前往交作业。'}
         from playwright.sync_api import sync_playwright
-        # Start/connect to the dedicated window before choosing an origin.  A
-        # school link may need the official SSO bridge to the central lab host.
-        backend.ensure_chrome(app=False)
+        # Parallelize browser startup/CDP prep with fast HTTP report pre-check!
+        fast_patch = None
+        http_mod = getattr(backend, 'http_pool', None)
+        fast_ctx = http_mod.shared_fast_context(backend.DATA_DIR / 'browser_session.json') if http_mod is not None else None
+
+        def _precheck_report():
+            if fast_ctx is not None and _supported(record):
+                try:
+                    return lab.read_report(fast_ctx, record)
+                except Exception:
+                    return None
+            return None
+
+        with ThreadPoolExecutor(max_workers=2) as prep_pool:
+            f_chrome = prep_pool.submit(backend.ensure_chrome, app=False)
+            f_patch = prep_pool.submit(_precheck_report)
+            f_chrome.result()
+            fast_patch = f_patch.result()
+
         with sync_playwright() as playwright:
             context = None
             try:
@@ -284,7 +543,7 @@ def fill_assignment(key):
                 if not _supported(record):
                     _open_original(context, record, backend=backend)
                     return {'filled': [], 'skipped': [], 'message': '当前填写方式尚未验证，已打开原网页供你完成。'}
-                patch = lab.read_report(context, record)
+                patch = fast_patch if (isinstance(fast_patch, dict) and fast_patch.get('questions')) else lab.read_report(context, record)
                 fresh = dict(record, **patch)
                 if not _supported(fresh):
                     _open_original(context, fresh, backend=backend)
@@ -292,6 +551,18 @@ def fill_assignment(key):
                 reason = _fresh_reason(patch)
                 if reason:
                     return {'filled': [], 'skipped': [], 'message': reason}
+                local = {str(qid): standard._local_attachment_files(backend, saved.get('files'))
+                         for qid, saved in answers.items() if isinstance(saved, dict)}
+                if str((fresh.get('lab_report') or {}).get('type')) == '1':
+                    blanks = [p for p in context.pages if runtime.is_blank_or_loading_url(getattr(p, 'url', ''))]
+                    matches = [p for p in context.pages if 'office.chaoxing.com' in (getattr(p, 'url', '') or '').lower()]
+                    page = matches[-1] if matches else (blanks[-1] if blanks else context.new_page())
+                    if not matches:
+                        runtime.show_loading_splash(page, fresh.get('title') or record.get('title'))
+                    standard._activate_page(backend, context, page)
+                    result = _fill_type1_office_form(page, context, fresh, patch['questions'], answers, local, submit=False)
+                    result['message'] = f"已填入 {len(result['filled'])} 项，跳过 {len(result['skipped'])} 项。请在网页检查后自行提交。"
+                    return result
                 matches = [page for page in context.pages if _page_matches(fresh, page.url)]
                 if len(matches) > 1:
                     return {'filled': [], 'skipped': [], 'message': '打开了多个相同作业页面，请保留一个后重试。'}
@@ -303,14 +574,11 @@ def fill_assignment(key):
                 if not matches:
                     page.goto(entry_url(fresh), wait_until='domcontentloaded', timeout=25000)
                 page.locator('.el-form-item input[type="file"][name="files"]').first.wait_for(state='attached', timeout=10000)
-                # Recheck current server state after asynchronous editor loading.
                 patch = lab.read_report(context, fresh)
                 fresh.update(patch)
                 reason = _fresh_reason(patch)
                 if reason:
                     return {'filled': [], 'skipped': [], 'message': reason}
-                local = {str(qid): standard._local_attachment_files(backend, saved.get('files'))
-                         for qid, saved in answers.items() if isinstance(saved, dict)}
                 result = fill_page(page, fresh, patch['questions'], answers, local)
                 result['message'] = f"已填入 {len(result['filled'])} 题，跳过 {len(result['skipped'])} 题。请在网页检查后自行提交。"
                 return result

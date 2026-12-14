@@ -30,11 +30,28 @@ _MAX_PER_HOST = 4
 # (GET/HEAD) requests are retried on a fresh connection after a short pause.
 # Timeouts are not retried: each already cost the full timeout, and retrying
 # them made slow refreshes far slower.
+_CONNECT_TIMEOUT_SEC = 4.0
 _NETWORK_RETRIES = 2
-_RETRY_DELAYS = (0.5, 1.2)
-_TRANSIENT_ERRORS = (ssl.SSLError, ConnectionError, http.client.IncompleteRead, EOFError)
+_RETRY_DELAYS = (0.2, 0.5)
+_TRANSIENT_ERRORS = (
+    ssl.SSLError,
+    ConnectionError,
+    TimeoutError,
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    EOFError,
+)
+_IDEMPOTENT_POST_PATHS = (
+    '/pc/notice/getnoticelist',
+    '/course/phone/courselistdata',
+    '/visit/courselistdata',
+    '/work/getallwork',
+)
 _SSL_CONTEXT_LOCK = threading.Lock()
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+_SHARED_CTX_LOCK = threading.Lock()
+_SHARED_CTX_CACHE: dict[str, tuple[int, 'FastCookieContext']] = {}
 
 
 class RateLimitedError(RuntimeError):
@@ -177,6 +194,38 @@ def supports_concurrency(context) -> bool:
     return context is not None and getattr(context, 'supports_concurrent_requests', False) is True
 
 
+_DEFAULT_HTTP_CONNECTION = http.client.HTTPConnection
+_DEFAULT_HTTPS_CONNECTION = http.client.HTTPSConnection
+
+
+class _FastHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection with fast connect timeout and full read timeout."""
+
+    def connect(self):
+        full_timeout = self.timeout
+        self.timeout = min(float(full_timeout or _CONNECT_TIMEOUT_SEC), _CONNECT_TIMEOUT_SEC)
+        try:
+            super().connect()
+        finally:
+            self.timeout = full_timeout
+        if getattr(self, 'sock', None) is not None and full_timeout:
+            self.sock.settimeout(full_timeout)
+
+
+class _FastHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection with fast connect/handshake timeout and full read timeout."""
+
+    def connect(self):
+        full_timeout = self.timeout
+        self.timeout = min(float(full_timeout or _CONNECT_TIMEOUT_SEC), _CONNECT_TIMEOUT_SEC)
+        try:
+            super().connect()
+        finally:
+            self.timeout = full_timeout
+        if getattr(self, 'sock', None) is not None and full_timeout:
+            self.sock.settimeout(full_timeout)
+
+
 class _RequestNamespace:
     def __init__(self, context: FastCookieContext):
         self._ctx = context
@@ -185,9 +234,35 @@ class _RequestNamespace:
         return self._ctx._send('GET', url, params=params, timeout=timeout, headers=headers,
                                max_redirects=max_redirects, fail_on_status_code=fail_on_status_code)
 
-    def post(self, url, *, params=None, form=None, data=None, timeout=15000, headers=None, max_redirects=None, fail_on_status_code=False):
+    def post(self, url, *, params=None, form=None, data=None, timeout=15000, headers=None,
+             max_redirects=None, fail_on_status_code=False, idempotent=False):
         return self._ctx._send('POST', url, params=params, form=form, data=data, timeout=timeout,
-                               headers=headers, max_redirects=max_redirects, fail_on_status_code=fail_on_status_code)
+                               headers=headers, max_redirects=max_redirects,
+                               fail_on_status_code=fail_on_status_code, idempotent=bool(idempotent))
+
+
+def shared_fast_context(session_path: Path) -> FastCookieContext | None:
+    """Return a process-wide cached FastCookieContext keyed by session file mtime."""
+    target = Path(session_path)
+    if not has_session_cookies(target):
+        return None
+    try:
+        mtime_ns = target.stat().st_mtime_ns
+    except OSError:
+        return None
+    key = str(target.resolve())
+    with _SHARED_CTX_LOCK:
+        cached = _SHARED_CTX_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+        ctx = FastCookieContext(session_path=target)
+        if cached is not None:
+            try:
+                cached[1].close()
+            except Exception:
+                pass
+        _SHARED_CTX_CACHE[key] = (mtime_ns, ctx)
+        return ctx
 
 
 class FastCookieContext:
@@ -425,9 +500,15 @@ class FastCookieContext:
             except Exception:
                 pass
         if scheme == 'https':
-            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout_sec, context=self._ssl_ctx)
+            if http.client.HTTPSConnection is _DEFAULT_HTTPS_CONNECTION:
+                conn = _FastHTTPSConnection(host, port=port, timeout=timeout_sec, context=self._ssl_ctx)
+            else:
+                conn = http.client.HTTPSConnection(host, port=port, timeout=timeout_sec, context=self._ssl_ctx)
         else:
-            conn = http.client.HTTPConnection(host, port=port, timeout=timeout_sec)
+            if http.client.HTTPConnection is _DEFAULT_HTTP_CONNECTION:
+                conn = _FastHTTPConnection(host, port=port, timeout=timeout_sec)
+            else:
+                conn = http.client.HTTPConnection(host, port=port, timeout=timeout_sec)
         return conn, False
 
     def _put_conn(self, scheme: str, host: str, port: int, conn):
@@ -440,7 +521,8 @@ class FastCookieContext:
                 pass
         pool[(scheme, host, port)] = (conn, time.monotonic())
 
-    def _single_hop(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout_sec: float):
+    def _single_hop(self, method: str, url: str, headers: dict[str, str], body: bytes | None,
+                    timeout_sec: float, *, idempotent: bool = False):
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
             raise ValueError('无效的请求地址')
@@ -473,13 +555,17 @@ class FastCookieContext:
         if cookie_header and 'cookie' not in lower_keys:
             req_headers['Cookie'] = cookie_header
 
+        path_low = (parsed.path or '').lower()
+        can_retry = method.upper() in ('GET', 'HEAD') or idempotent or any(
+            p in path_low for p in _IDEMPOTENT_POST_PATHS
+        )
         throttled = self.is_host_throttled(host)
         with self._host_semaphore(host):
             serial_ctx = self._host_serial_lock(host) if throttled else None
             if serial_ctx is not None:
                 serial_ctx.acquire()
             try:
-                retries_left = _NETWORK_RETRIES if method.upper() in ('GET', 'HEAD') else 0
+                retries_left = _NETWORK_RETRIES if can_retry else 0
                 stale_retry = True
                 while True:
                     conn, was_pooled = self._get_conn(parsed.scheme, host, port, timeout_sec)
@@ -507,12 +593,13 @@ class FastCookieContext:
                             # An idle pooled connection may simply have expired.
                             stale_retry = False
                             continue
-                        if (not isinstance(exc, _TRANSIENT_ERRORS) or isinstance(exc, TimeoutError)
-                                or isinstance(exc, ssl.SSLCertVerificationError) or retries_left <= 0):
+                        if (not isinstance(exc, _TRANSIENT_ERRORS)
+                                or isinstance(exc, ssl.SSLCertVerificationError)
+                                or retries_left <= 0):
                             raise
                         delay = _RETRY_DELAYS[min(_NETWORK_RETRIES - retries_left, len(_RETRY_DELAYS) - 1)]
                         retries_left -= 1
-                        time.sleep(delay + random.uniform(0.0, 0.25))
+                        time.sleep(delay + random.uniform(0.0, 0.2))
             finally:
                 if serial_ctx is not None:
                     serial_ctx.release()
@@ -527,7 +614,8 @@ class FastCookieContext:
         return status, lower_headers, decompressed, msg
 
     def _send(self, method: str, url: str, *, params=None, form=None, data=None,
-              timeout=15000, headers=None, max_redirects=None, fail_on_status_code=False) -> FastResponse:
+              timeout=15000, headers=None, max_redirects=None, fail_on_status_code=False,
+              idempotent: bool = False) -> FastResponse:
         current_url = _merge_url_params(str(url), params)
         current_method = method.upper()
         req_headers = dict(headers or {})
@@ -553,7 +641,7 @@ class FastCookieContext:
         rate_attempt = 0
         while True:
             status, resp_headers, content, _msg = self._single_hop(
-                current_method, current_url, req_headers, body, timeout_sec
+                current_method, current_url, req_headers, body, timeout_sec, idempotent=idempotent
             )
             if status in (429, 503):
                 self._note_host_rate_limit(urllib.parse.urlsplit(current_url).hostname or '')

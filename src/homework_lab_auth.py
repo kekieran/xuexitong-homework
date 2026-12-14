@@ -6,6 +6,7 @@ performs GET requests; it never copies cookies or opens report pages in a browse
 from __future__ import annotations
 
 import re
+import time
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 from homework_lab import dispose_response as _dispose
@@ -116,6 +117,22 @@ def _school_bridge(context, fid):
             _dispose(response)
 
 
+_SESSION_CACHE_TTL_SEC = 180.0
+
+
+def invalidate_session(context, origin=None, fid=None):
+    """Clear cached lab session state on a FastCookieContext."""
+    cache = getattr(context, '_lab_session_cache', None)
+    if not isinstance(cache, dict):
+        return
+    if origin is None and fid is None:
+        cache.clear()
+        return
+    key = (origin, str(fid)) if fid is not None else None
+    if key is not None:
+        cache.pop(key, None)
+
+
 def ensure_session(context, origin, fid):
     """Return the authenticated origin, or raise a fixed, non-sensitive error."""
     allowed_origins = _ORIGINS | ({school.school_origin('')} - {''})
@@ -124,8 +141,23 @@ def ensure_session(context, origin, fid):
     fid = str(fid)
     if not re.fullmatch(r'[1-9][0-9]{0,11}', fid):
         raise ValueError('实验报告学校信息无效')
+    use_cache = getattr(context, 'is_fast_http_context', False) is True
+    if use_cache:
+        cache = getattr(context, '_lab_session_cache', None)
+        if not isinstance(cache, dict):
+            cache = {}
+            try:
+                setattr(context, '_lab_session_cache', cache)
+            except Exception:
+                use_cache = False
+        if use_cache:
+            cached = cache.get((origin, fid))
+            if cached and (time.monotonic() - cached[1]) < _SESSION_CACHE_TTL_SEC:
+                return cached[0]
     code = _space_login(context, origin, fid)
     if code == 1000:
+        if use_cache:
+            context._lab_session_cache[(origin, fid)] = (origin, time.monotonic())
         return origin
     allowed_fids = {'1860'} | ({school.school_fid('')} - {''})
     if code != 1005 or fid not in allowed_fids:
@@ -133,4 +165,6 @@ def ensure_session(context, origin, fid):
     _school_bridge(context, fid)
     if _space_login(context, CENTRAL_ORIGIN, fid) != 1000:
         raise RuntimeError(LOGIN_REQUIRED)
+    if use_cache:
+        context._lab_session_cache[(origin, fid)] = (CENTRAL_ORIGIN, time.monotonic())
     return CENTRAL_ORIGIN

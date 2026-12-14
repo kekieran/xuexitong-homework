@@ -479,8 +479,32 @@ def canonical_key(key):
     return backend.canonical_key(key)
 
 
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE = {'key': None, 'data': None}
+
+
+def _file_stamp(path):
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def workspace_snapshot():
     """Additive API fields: per-record progress/capabilities plus dashboard v1."""
+    with AUTH_LOCK:
+        auth_sites = dict(AUTH.get('sites') or {})
+    cache_key = (
+        str(backend.DATA_DIR),
+        _file_stamp(backend.STATE_FILE),
+        _file_stamp(backend.DRAFTS_FILE),
+        _file_stamp(backend.OVERRIDES_FILE),
+        tuple(sorted(auth_sites.items())),
+    )
+    with _SNAPSHOT_CACHE_LOCK:
+        if _SNAPSHOT_CACHE['key'] == cache_key and _SNAPSHOT_CACHE['data'] is not None:
+            return _SNAPSHOT_CACHE['data']
     with backend.STATE_LOCK:
         state = backend.load_state()
         overrides = backend.local_overrides()
@@ -511,7 +535,7 @@ def workspace_snapshot():
             record['auth_platform'] = retention.platform(record)
             # Display layer only: a confirmed login hides the stale error in this
             # response. retention.clear_login_errors() does the persistent cleanup.
-            if retention.login_error(record) and auth_snapshot()['sites'].get(record['auth_platform']):
+            if retention.login_error(record) and auth_sites.get(record['auth_platform']):
                 record.pop('content_error', None)
             record['progress'] = workspace.answer_progress(record, {} if record['group'] == 'history' else drafts.get(key, {}))
             record['capabilities'] = workspace.capabilities(record)
@@ -521,13 +545,22 @@ def workspace_snapshot():
                 record['review_attachments'] = list(info.get('review_attachments') or [])
                 record['child_tasks'] = list(info.get('child_reports') or [])
                 record['instructions_source'] = info.get('instructions_source')
-                if str(info.get('status_code')) == '5' and not record.get('submission_note'):
-                    record['submission_note'] = '待重做'
+                if not record.get('form_layout') and info.get('form_layout'):
+                    record['form_layout'] = list(info.get('form_layout') or [])
+                if str(info.get('status_code')) == '5' or record.get('lifecycle_status') == 'redo':
+                    if info.get('rollback_reason'):
+                        record['rollback_reason'] = str(info['rollback_reason']).strip()
+                    if not record.get('submission_note'):
+                        record['submission_note'] = '待重做'
             records.append(record)
-    return {'assignments': records, 'record_aliases': state.get('record_aliases', {}),
+    snap = {'assignments': records, 'record_aliases': state.get('record_aliases', {}),
             'last_success': state.get('last_success'), 'last_check': state.get('last_check'),
             'last_stats': state.get('last_stats'),
             'dashboard': workspace.dashboard(records)}
+    with _SNAPSHOT_CACHE_LOCK:
+        _SNAPSHOT_CACHE['key'] = cache_key
+        _SNAPSHOT_CACHE['data'] = snap
+    return snap
 
 def assignment(key):
     record = backend.load_state().get("assignments", {}).get(canonical_key(key))

@@ -373,10 +373,19 @@ def match_course_materials(context, record: dict, *, docs_dir: Path | None = Non
             'checked_paths': ['实验报告详情接口', '表单预填接口'],
         }
 
-    # 1. Check course chapters / knowledge cards
+    # 1 & 2. Check course chapters / knowledge cards and course data / materials (concurrently when supported)
     cards_url = f'{origin}/mooc-ans/knowledge/cards?courseid={course_id}'
-    checked_paths.append('课程章节 knowledge/cards')
-    cards_html = _fetch_text_quiet(context, cards_url)
+    data_url = f'{origin}/mooc-ans/coursedata?courseId={course_id}&type=1'
+    checked_paths.extend(['课程章节 knowledge/cards', '课程资料 coursedata'])
+    if http_pool.supports_concurrency(context):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_cards = pool.submit(_fetch_text_quiet, context, cards_url)
+            f_data = pool.submit(_fetch_text_quiet, context, data_url)
+            cards_html = f_cards.result()
+            data_html = f_data.result()
+    else:
+        cards_html = _fetch_text_quiet(context, cards_url)
+        data_html = _fetch_text_quiet(context, data_url)
     if cards_html:
         root = dom.parse(cards_html)
         for node in root.all('a', attr='href') + root.all(attr='data-objectid'):
@@ -395,10 +404,6 @@ def match_course_materials(context, record: dict, *, docs_dir: Path | None = Non
                     'source': 'knowledge/cards',
                 })
 
-    # 2. Check course data / materials
-    data_url = f'{origin}/mooc-ans/coursedata?courseId={course_id}&type=1'
-    checked_paths.append('课程资料 coursedata')
-    data_html = _fetch_text_quiet(context, data_url)
     if data_html:
         root = dom.parse(data_html)
         for node in root.all('li') + root.all('tr'):

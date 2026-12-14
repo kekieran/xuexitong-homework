@@ -3,7 +3,7 @@
 const $ = s => document.querySelector(s);
 const token = $('meta[name="app-token"]').content;
 const GROUPS = {active: '待完成', review: '待核实', history: '历史'};
-const TYPES = {single: '单选题', multiple: '多选题', judgment: '判断题', blank: '填空题', essay: '简答题', upload: '附件题', compound: '复合题', matching: '连线题', ordering: '排序题', oral: '口语题', coding: '程序题', unsupported: '未识别题型'};
+const TYPES = {single: '单选题', multiple: '多选题', judgment: '判断题', blank: '填空题', essay: '简答题', upload: '附件题', table: '表格填写', compound: '复合题', matching: '连线题', ordering: '排序题', oral: '口语题', coding: '程序题', unsupported: '未识别题型'};
 const SITES = {chaoxing: '学习通主站', school: '学校学习通'};
 const SUBS = {
   review: [['all', '全部'], ['deadline', '截止时间待核实'], ['status', '提交状态待核实']],
@@ -558,36 +558,43 @@ async function flush(key) {
   if (dirty.has(key)) return flush(key);
 }
 async function flushAll() { await Promise.all([...dirty.keys()].map(flush)); }
+const draftLoads = new Map();
 async function getDraft(key) {
   if (S.records.find(r => r.key === key)?.group === 'history') {
     discardHistoryDraft(key);
     return {answers: {}};
   }
   if (drafts.has(key)) return drafts.get(key);
-  const draft = await api('/api/draft?key=' + encodeURIComponent(key));
-  draft.answers ??= {};
-  drafts.set(key, draft);
-  let recovered = false;
-  try {
-    const keys = aliasKeys(key);
-    const recoveries = keys
-      .map(k => ({key: k, data: JSON.parse(localStorage.getItem('homework-recovery:' + k))}))
-      .filter(r => r.data?.draft && r.data.savedAt > Math.max(new Date(draft.updated_at || 0).getTime(), new Date(S.records.find(x => x.key === key)?.history_cleaned_at || 0).getTime()))
-      .sort((a, b) => a.data.savedAt - b.data.savedAt);
-    for (const {data} of recoveries) {
-      const changes = data.draft._changed_questions || Object.keys(data.draft.answers || {});
-      for (const qid of changes) if (data.draft.answers?.[qid]) draft.answers[qid] = data.draft.answers[qid];
-      if (data.draft.legacy_text) draft.legacy_text = data.draft.legacy_text;
-      recovered = true;
-    }
-    if (recovered) {
-      markDirty(key);
-      for (const {key: oldKey} of recoveries) if (oldKey !== key) localStorage.removeItem('homework-recovery:' + oldKey);
-      toast('已恢复上次未完成保存的答案', 'warn');
-    }
-  } catch {}
-  if (!saveState.has(key)) saveState.set(key, {state: 'saved', at: draft.updated_at});
-  return draft;
+  if (draftLoads.has(key)) return draftLoads.get(key);
+  const promise = (async () => {
+    const draft = await api('/api/draft?key=' + encodeURIComponent(key));
+    if (drafts.has(key)) return drafts.get(key);
+    draft.answers ??= {};
+    drafts.set(key, draft);
+    let recovered = false;
+    try {
+      const keys = aliasKeys(key);
+      const recoveries = keys
+        .map(k => ({key: k, data: JSON.parse(localStorage.getItem('homework-recovery:' + k))}))
+        .filter(r => r.data?.draft && r.data.savedAt > Math.max(new Date(draft.updated_at || 0).getTime(), new Date(S.records.find(x => x.key === key)?.history_cleaned_at || 0).getTime()))
+        .sort((a, b) => a.data.savedAt - b.data.savedAt);
+      for (const {data} of recoveries) {
+        const changes = data.draft._changed_questions || Object.keys(data.draft.answers || {});
+        for (const qid of changes) if (data.draft.answers?.[qid]) draft.answers[qid] = data.draft.answers[qid];
+        if (data.draft.legacy_text) draft.legacy_text = data.draft.legacy_text;
+        recovered = true;
+      }
+      if (recovered) {
+        markDirty(key);
+        for (const {key: oldKey} of recoveries) if (oldKey !== key) localStorage.removeItem('homework-recovery:' + oldKey);
+        toast('已恢复上次未完成保存的答案', 'warn');
+      }
+    } catch {}
+    if (!saveState.has(key)) saveState.set(key, {state: 'saved', at: draft.updated_at});
+    return draft;
+  })();
+  draftLoads.set(key, promise);
+  try { return await promise; } finally { draftLoads.delete(key); }
 }
 
 /* ---------- Rich content ---------- */
@@ -998,6 +1005,11 @@ function listItem(r, idx = 0, firstIn = false, tabDir = 0, filterEnter = false, 
     }
   }
   b.append(foot);
+  b.addEventListener('pointerenter', () => {
+    if (r.group !== 'history' && !drafts.has(r.key)) {
+      getDraft(r.key).catch(() => {});
+    }
+  }, {once: true, passive: true});
   b.onclick = () => select(r.key);
   return b;
 }
@@ -1773,17 +1785,16 @@ function renderBanners() {
     items.push({key: 'save', sig: '', build: () => ({tone: 'danger', icon: icon('alert'), title: '答案未能保存', detail: '已暂存在浏览器，会自动重试', alert: true, actions: [islandBtn('重试', retrySave)]})});
   }
   const a = S.auth;
-  // Home and sidebar already show the login entry; the island is for open assignments.
-  if (S.key && a && a.state === 'login_required' && !(S.job.busy && S.job.action === 'login')) {
+  // Home and sidebar already show the login entry; the island also surfaces login prompts everywhere.
+  if (a && a.state === 'login_required' && !(S.job.busy && S.job.action === 'login')) {
     const ever = everLoggedIn();
-    items.push({key: 'login', sig: String(ever), build: () => ({tone: 'clay', icon: icon('lock'), title: ever ? '登录已失效' : '尚未登录', detail: '登录后才能读取题目和填入答案', large: true, actions: [islandBtn('登录', openLogin)]})});
+    items.push({key: 'login', sig: String(ever), build: () => ({tone: 'clay', icon: icon('lock'), title: ever ? '登录已失效' : '尚未登录', detail: '登录后才能读取题目和填入答案', large: true, urgent: true, actions: [islandBtn('登录', openLogin)]})});
   }
   if (S.job.busy) items.push({key: 'busy', sig: [S.job.action, S.jobKey, S.job.message].join('|'), build: busySpec});
   items.push(...recordIssueItems());
   const warnings = visibleUpdateWarnings();
-  // 打开一份待完成作业时，岛留给这份作业的倒计时，不显示全局的读取失败汇总。
-  const onDetail = S.key && record() && record().group !== 'history';
-  if (warnings.length && S.loaded && !S.job.busy && !onDetail) {
+  // 读取失败汇总也只是收起态的一个角标，详情页同样保留，倒计时不会被挡住。
+  if (warnings.length && S.loaded && !S.job.busy) {
     items.push({key: 'warnings', sig: JSON.stringify(warnings), build: () => warningsSpec(warnings)});
   }
   Island.setStatus(items);
@@ -1794,6 +1805,40 @@ function recordIssueItems() {
   const r = record();
   if (!r || r.group === 'history') return [];
   const items = [];
+  const watch = S.watchingSub.get(r.key);
+  if (watch) {
+    const checking = S.subCheckBusyKey === r.key;
+    const isWarn = watch.state === 'unsubmitted' && !checking;
+    if (checking) {
+      items.push({key: 'rec-subwatch', sig: [r.key, 'checking'].join('|'), build: () => ({
+        tone: 'clay', spin: true, icon: icon('loader'),
+        title: '正在后台核对提交状态…', detail: '确认提交后将自动移入历史',
+        panel: () => el('div', '', '正在向学习通核对这份作业的最新提交状态，确认提交后会自动移入历史。'),
+      })});
+    } else if (isWarn) {
+      items.push({key: 'rec-subwatch', sig: [r.key, 'unsubmitted', S.online].join('|'), build: () => {
+        const retryBtn = islandBtn('再检查', () => triggerSubmissionCheck(r.key));
+        retryBtn.disabled = !S.online;
+        return {
+          tone: 'warn', icon: icon('alert'),
+          title: '未检测到提交', detail: '若已在网页保存，仍需在网页点击提交', large: true,
+          actions: [retryBtn],
+          panel: () => el('div', '', '未检测到提交（若已在网页保存，仍需在网页点击提交），作业仍保留在待完成。'),
+        };
+      }});
+    } else {
+      items.push({key: 'rec-subwatch', sig: [r.key, 'watching', S.online].join('|'), build: () => {
+        const checkNowBtn = islandBtn('立即检查', () => triggerSubmissionCheck(r.key));
+        checkNowBtn.disabled = !S.online;
+        return {
+          tone: 'clay', icon: icon('info'),
+          title: '等待网页提交', detail: '提交后切回本窗口将自动核对', large: true,
+          actions: [checkNowBtn],
+          panel: () => el('div', '', '已在学习通打开作业，在网页点击提交后切回本窗口将自动核对；也可以点击按钮立即检查。'),
+        };
+      }});
+    }
+  }
   if (r.content_error) {
     const login = /需要重新登录|LOGIN_REQUIRED/.test(r.content_error);
     if (!(login && r.auth_platform && S.auth?.sites?.[r.auth_platform])) {
@@ -1803,6 +1848,12 @@ function recordIssueItems() {
         : {tone: 'danger', icon: icon('alert'), title: '题目读取失败', detail: explainText(r.content_error), large: true,
            actions: [rereadIslandBtn(r)], panel: () => el('div', '', explainText(r.content_error))}});
     }
+  }
+  if (r.rollback_reason) {
+    items.push({key: 'rec-rollback', sig: [r.key, r.rollback_reason].join('|'), build: () => ({
+      tone: 'warn', icon: icon('alert'), title: '退回重做原因', detail: r.rollback_reason, large: true,
+      panel: () => el('div', '', r.rollback_reason),
+    })});
   }
   if (r.group === 'review') {
     const lines = r.review_prompt ? [r.review_prompt] : reviewReasons(r).map(x => x === 'deadline' ? '截止时间不确定，不会计入待完成。' : '无法确认是否已提交。');
@@ -1840,6 +1891,14 @@ function recordIssueItems() {
         },
       };
     }});
+  }
+  if (r.group_info?.status_label) {
+    const needGroup = /待建组|选组|未入组|未分组/.test(r.group_info.status_label);
+    items.push({key: 'rec-group', sig: [r.key, r.group_info.status_label].join('|'), build: () => ({
+      tone: needGroup ? 'warn' : 'neutral', icon: icon(needGroup ? 'alert' : 'info'),
+      title: '小组报告状态', detail: r.group_info.status_label, large: true,
+      panel: () => el('div', '', r.group_info.status_label),
+    })});
   }
   // 题目未能自动提取：紧凑态只说缺什么，悬停展开看尝试过的读取方式、截图和处理按钮。
   if (!r.questions?.length && r.degradation_card) {
@@ -1894,6 +1953,15 @@ function recordIssueItems() {
       tone: 'neutral', icon: icon('info'), title: '建议重新读取题目', detail: r.content_status, actions: [rereadIslandBtn(r)],
     })});
   }
+  const unsupportedCount = (r.questions || []).filter(isUnsupported).length;
+  if (unsupportedCount > 0) {
+    items.push({key: 'rec-unsupported', sig: [r.key, unsupportedCount].join('|'), build: () => ({
+      tone: 'warn', icon: icon('alert'),
+      title: `${unsupportedCount} 道题需在网页作答`,
+      detail: '题型暂不支持自动填入，可在下方记草稿', large: true,
+      panel: () => el('div', '', `共有 ${unsupportedCount} 道题的题型暂不支持自动填入，请在学习通页面完成作答，题目下方仍可记录草稿。`),
+    })});
+  }
   return items;
 }
 function progressRingIcon(pct) {
@@ -1923,8 +1991,11 @@ function nearestDue() {
   };
 }
 // 空闲时轮播：当前作答进度、最近截止、上次更新、下次提醒；悬停展开为概览。
+let islandRecordKey;
 function renderIdle() {
   if (!window.Island) return;
+  // 切换到别的作业（或回到首页）时收回灵动岛，不把上一份作业的展开面板带过去。
+  if (S.key !== islandRecordKey) { islandRecordKey = S.key; Island.collapse?.(); }
   const items = [], r = record();
   // 详情页：岛只显示这份作业的截止倒计时（常驻），展开为居中的大号倒计时。
   if (S.key && r && r.group !== 'history') {
@@ -1952,9 +2023,36 @@ function renderIdle() {
           tick();
           timer = setInterval(tick, 1000);
           box.append(big, el('div', 'island-count-sub', `${dl.getMonth() + 1}月${dl.getDate()}日 ${WEEKDAY[dl.getDay()]} ${hm(dl)} 截止`));
-        } else box.append(el('div', 'island-count-sub', d.text));
+        } else {
+          // 没有倒计时可显示：已截止（可补交）/ 尚未开放 / 截止时间待核实 / 不限截止。
+          // 统一成「大字状态 + 一行说明」，和倒计时的版式一致。
+          let big = d.short, sub = d.text === d.short ? '' : d.text;
+          const overdue = r.lifecycle_status === 'overdue_open' || r.availability === 'overdue_open' || (dl && mins <= 0);
+          if (overdue) {
+            big = '已截止';
+            const parts = [];
+            if (dl) {
+              parts.push(`${dl.getMonth() + 1}月${dl.getDate()}日 ${WEEKDAY[dl.getDay()]} ${hm(dl)} 截止`);
+              const days = Math.floor((Date.now() - dl) / 864e5);
+              if (days >= 1) parts.push(`已过 ${days} 天`);
+            }
+            const sup = parseDate(r.supplement_deadline);
+            parts.push(sup ? `${stamp(r.supplement_deadline)} 前可补交` : '仍可补交');
+            sub = parts.join(' · ');
+          }
+          box.append(el('div', 'island-count-big island-count-word', big));
+          if (sub) box.append(el('div', 'island-count-sub', sub));
+        }
         return box;
       },
+    })}]);
+    return;
+  }
+  if (S.key && r && r.group === 'history') {
+    const st = statusInfo(r);
+    Island.setIdle([{key: 'history-info', sig: [r.key, st.label].join('|'), build: () => ({
+      tone: 'neutral', icon: icon('info'), title: st.label, detail: '历史作业仅保留基本信息', sticky: true,
+      panel: () => el('div', '', `${st.label} · 历史作业仅保留基本信息。`),
     })}]);
     return;
   }
@@ -1965,16 +2063,17 @@ function renderIdle() {
       title: `已作答 ${p.answered} / ${p.total}`, detail: text,
     })});
   }
+  // 首页 / 列表：收起态常驻显示最近截止的剩余时间（没有待截止作业时显示更新时间），
+  // 更新时间、下次提醒等放进悬停展开的概览里。
   const nearest = S.loaded ? nearestDue() : null;
-  if (nearest) items.push({key: 'due', sig: nearest.title + nearest.detail, build: () => ({tone: nearest.urgent ? 'clay' : 'neutral', icon: icon('clock'), title: nearest.title, detail: nearest.detail})});
   let updated = '';
   if (S.loaded) {
     const d = S.lastSuccess && parseDate(S.lastSuccess);
     updated = d ? (dayLabel(d) === '今天' ? hm(d) : dayLabel(d) + ' ' + hm(d)) : '';
-    items.push({key: 'updated', sig: updated, build: () => ({tone: 'neutral', icon: icon('refresh'), title: updated ? '更新于 ' + updated : '尚未更新'})});
   }
+  if (nearest) items.push({key: 'due', sig: nearest.title + nearest.detail, build: () => ({tone: nearest.urgent ? 'clay' : 'neutral', icon: icon('clock'), title: nearest.detail, detail: nearest.title, sticky: true})});
+  else if (S.loaded) items.push({key: 'updated', sig: updated, build: () => ({tone: 'neutral', icon: icon('refresh'), title: updated ? '更新于 ' + updated : '尚未更新', sticky: true})});
   const slot = S.reminder?.enabled ? reminderSlots(S.reminder)[0] : null;
-  if (slot) items.push({key: 'reminder', sig: slot.day + slot.value, build: () => ({tone: 'neutral', icon: icon('bell'), title: `${slot.day} ${slot.value} 提醒你`})});
   const active = S.records.filter(x => x.group === 'active').length;
   Island.setIdle(items, {
     title: active ? `还有 ${active} 份作业待完成` : '待完成作业都清空了',
@@ -1999,7 +2098,8 @@ function renderIdle() {
   });
 }
 function renderStatus(force = false) {
-  const memo = JSON.stringify([S.job.busy, S.job.action, S.job.message, S.jobKey, S.auth, S.reminder, S.online, S.serverLost, S.loaded, S.lastSuccess, S.lastCheck, S.warnings, warningDismissal, S.key]);
+  const watchState = S.key ? S.watchingSub.get(S.key)?.state || '' : '';
+  const memo = JSON.stringify([S.job.busy, S.job.action, S.job.message, S.jobKey, S.auth, S.reminder, S.online, S.serverLost, S.loaded, S.lastSuccess, S.lastCheck, S.warnings, warningDismissal, S.key, S.subCheckBusyKey, watchState]);
   if (!force && memo === S.statusMemo) return;
   S.statusMemo = memo;
   renderAccount();
@@ -2084,17 +2184,13 @@ function renderWelcome() {
   head.append(intro);
   w.append(head);
 
-  if (S.auth?.state === 'login_required') {
-    const b = btn('登录作业通', 'btn-primary', openLogin);
-    b.disabled = S.job.busy;
-    w.append(stg(callout('login', 'lock', everLoggedIn() ? '登录已失效' : '登录作业通', '登录后才能读取作业和填入答案。', b)));
-  }
   if (!S.loaded) { mount(); art.play(); return; }
   if (!S.records.length) {
     const empty = el('div', 'empty anim-in'), ic = el('div', 'empty-icon'), row = el('div', 'notice-actions');
     ic.append(icon('inbox'));
     empty.append(ic, el('h2', '', '还没有作业'), el('p', '', S.auth?.state === 'logged_in' ? '刷新后会读取学习通里的作业。' : '登录后刷新即可看到作业。'));
     if (S.auth?.state === 'logged_in') row.append(Object.assign(btn('刷新作业', 'btn-primary', () => startAction('refresh'), 'refresh'), {disabled: S.job.busy || !S.online}));
+    else row.append(Object.assign(btn('登录作业通', 'btn-primary', openLogin, 'lock'), {disabled: S.job.busy}));
     empty.append(row);
     w.append(empty);
     mount();
@@ -2291,7 +2387,7 @@ function courseColor(name) {
 
 /* ---------- Detail ---------- */
 function fingerprint(r) {
-  return JSON.stringify([r.questions, r.group, r.status, r.deadline, r.deadline_kind, r.content_complete, r.content_warnings, r.content_error, r.content_status, r.instructions_html, r.instructions_text, r.instructions_source, r.attachments, r.online_attachments, r.review_attachments, r.child_tasks, r.submission_note, r.title, r.course, r.local_settings]);
+  return JSON.stringify([r.questions, r.group, r.status, r.deadline, r.deadline_kind, r.content_complete, r.content_warnings, r.content_error, r.content_status, r.instructions_html, r.instructions_text, r.instructions_source, r.attachments, r.online_attachments, r.review_attachments, r.child_tasks, r.submission_note, r.title, r.course, r.local_settings, r.form_layout, r.rollback_reason]);
 }
 function setView(v) {
   $('#app').dataset.view = v;
@@ -2523,31 +2619,9 @@ function notice(tone, iconName, title, lines = [], actions = []) {
 function rereadButton(r) {
   return Object.assign(btn('重新读取题目', 'btn-sm', () => startAction('refresh', r.key), 'refresh'), {disabled: S.job.busy || !S.online});
 }
-// 当前作业的读取失败等提示已移到灵动岛：这里只负责让岛按最新的作业数据刷新。
+// 当前作业的读取失败、退回原因、小组状态等提示已移到灵动岛：这里只负责让岛按最新的作业数据刷新。
 function renderContentWarning() {
   renderBanners();
-}
-function renderSubWatchBar(r) {
-  const watch = S.watchingSub.get(r.key);
-  if (!watch || r.group === 'history') return null;
-  const checking = S.subCheckBusyKey === r.key;
-  const isWarn = watch.state === 'unsubmitted' && !checking;
-  const bar = el('div', 'sub-watch' + (checking ? ' busy' : isWarn ? ' warn' : ''));
-  bar.id = 'sub-watch-bar';
-  if (checking) {
-    bar.append(el('span', 'pulse-dot'), el('span', 'sub-watch-text', '正在后台核对提交状态…'));
-  } else if (isWarn) {
-    bar.append(icon('alert'), el('span', 'sub-watch-text', '未检测到提交（若已在网页保存，仍需在网页点击提交），作业仍保留在待完成'));
-    const retry = btn('再检查', 'btn-sm', () => triggerSubmissionCheck(r.key), 'refresh');
-    retry.disabled = !S.online;
-    bar.append(retry);
-  } else {
-    bar.append(el('span', 'pulse-dot'), el('span', 'sub-watch-text', '已在学习通打开作业，提交后切回本窗口将自动核对'));
-    const checkNow = btn('我已提交，立即检查', 'btn-sm', () => triggerSubmissionCheck(r.key), 'check');
-    checkNow.disabled = !S.online;
-    bar.append(checkNow);
-  }
-  return bar;
 }
 function renderDetail(r, draft, keep = false) {
   if (!r) return;
@@ -2592,11 +2666,8 @@ function renderDetail(r, draft, keep = false) {
   }
   if (facts.childNodes.length) hero.append(facts);
   col.append(hero);
-  const subWatch = renderSubWatchBar(r);
-  if (subWatch) col.append(subWatch);
 
   if (!live) {
-    col.append(notice('soft', 'info', '', ['历史作业只保留基本信息。']));
     detail.replaceChildren(col);
     if (entering) staggerView(col, true);
     S.printed = fingerprint(r);
@@ -2606,10 +2677,7 @@ function renderDetail(r, draft, keep = false) {
     return;
   }
 
-  // 需要处理的提示（信息待核实、题目读取失败、题目可能不完整、建议重新读取）显示在灵动岛里，见 recordIssueItems。
-  if (r.group_info?.status_label) {
-    col.append(notice('soft', 'info', '小组报告状态', [r.group_info.status_label]));
-  }
+  // 需要处理的提示（信息待核实、退回原因、小组状态、提交核对、题目读取失败、题目可能不完整等）显示在灵动岛里，见 recordIssueItems。
   // 表单字段是平台内部用的，不显示。提交规格里真正的要求按正文显示。
   if (r.compliance_card && Object.keys(r.compliance_card).length) {
     const cc = r.compliance_card, req = [];
@@ -2664,11 +2732,20 @@ function renderDetail(r, draft, keep = false) {
     col.append(docNotice);
   }
 
-  if (r.instructions_html || r.instructions_text) {
-    const n = notice('soft', 'info', r.instructions_source === 'form_prefill' ? '表单预填说明' : '作业要求'), body = el('div', 'q-body');
-    renderRich(body, r.instructions_html, r.instructions_text);
-    n.querySelector('.notice-body').append(body);
-    col.append(n);
+  const hasFormSheet = Boolean(Array.isArray(r.form_layout) && r.form_layout.length && r.questions?.length);
+  if (!hasFormSheet && (r.instructions_html || r.instructions_text)) {
+    let instrHtml = r.instructions_html || '';
+    let instrText = r.instructions_text || '';
+    if (r.rollback_reason) {
+      instrHtml = instrHtml.replace(/^\s*<p>\s*<strong>退回重做原因：<\/strong>[\s\S]*?<\/p>\s*/i, '');
+      instrText = instrText.replace(/^\s*退回重做原因：[^\r\n]*[\r\n]*/i, '');
+    }
+    if (instrHtml.replace(/<[^>]+>/g, '').trim() || instrText.trim() || /<(img|table|audio|video)\b/i.test(instrHtml)) {
+      const n = notice('soft', 'info', r.instructions_source === 'form_prefill' ? '表单预填说明' : '作业要求'), body = el('div', 'q-body');
+      renderRich(body, instrHtml, instrText);
+      n.querySelector('.notice-body').append(body);
+      col.append(n);
+    }
   }
 
   if (draft.legacy_text) {
@@ -2682,14 +2759,14 @@ function renderDetail(r, draft, keep = false) {
     col.append(legacy);
   }
   const links = (r.attachments || []).filter(a => /^https?:\/\//i.test(a.url || '') && !PLATFORM_PAGE.test(a.url));
-  if (links.length) {
+  if (!hasFormSheet && links.length) {
     const n = notice('soft', 'clip', '题目附件');
     const box = el('div', 'links');
     for (const a of links) box.append(externalLink(a.url, a.name || a.title || '查看附件'));
     n.querySelector('.notice-body').append(box);
     col.append(n);
   }
-  for (const [label, files] of [['网页已上传文件', r.online_attachments], ['教师批阅文件', r.review_attachments]]) {
+  for (const [label, files] of (hasFormSheet ? [['教师批阅文件', r.review_attachments]] : [['网页已上传文件', r.online_attachments], ['教师批阅文件', r.review_attachments]])) {
     const valid = (files || []).filter(a => /^https?:\/\//i.test(a.url || '') && !PLATFORM_PAGE.test(a.url));
     if (!valid.length) continue;
     const n = notice('soft', 'clip', label), box = el('div', 'links');
@@ -2728,6 +2805,8 @@ function renderDetail(r, draft, keep = false) {
       empty.append(row);
       col.append(empty);
     }
+  } else if (hasFormSheet) {
+    col.append(renderLabFormSheet(r, draft));
   } else {
     const nav = el('div', 'qnav'), label = el('div', 'qnav-label', '题号'), dots = el('div', 'qnav-dots');
     dots.setAttribute('aria-label', '题号导航');
@@ -2927,9 +3006,8 @@ function questionCard(q, index, draft, key) {
   };
 
   if (isUnsupported(q)) {
-    art.append(notice('warn', 'alert', '题型未识别', ['请在学习通作答，下方可记草稿。']));
     const input = el('textarea', 'textarea short');
-    input.placeholder = '草稿';
+    input.placeholder = '在此记录草稿（此题需在学习通网页完成作答）';
     input.value = Array.isArray(cur) ? cur.join('\n') : cur || '';
     input.setAttribute('aria-label', `第 ${index + 1} 题草稿`);
     input.oninput = () => update(input.value);
@@ -2952,6 +3030,8 @@ function questionCard(q, index, draft, key) {
     const essayBox = essayInput(q, index, cur, update);
     if (isAiFilled) essayBox.querySelector('.textarea')?.classList.add('ai-hint-pulse');
     art.append(essayBox);
+  } else if (q.type === 'table') {
+    art.append(tableInput(q, index, cur, update));
   }
   art.append(filesBlock(q, draft, key, q.type === 'upload', paintStale));
   const template = window.HomeworkAI?.templateCard(q, draft, key);
@@ -3056,6 +3136,214 @@ function essayInput(q, index, cur, update) {
   box.append(input, foot);
   requestAnimationFrame(grow);
   return box;
+}
+function tableInput(q, index, cur, update) {
+  const cols = Array.isArray(q.columns) && q.columns.length ? q.columns : [{id: '1', label: '内容'}];
+  let rows = Array.isArray(cur) && cur.length ? cur.map(r => Array.isArray(r) ? [...r] : [String(r ?? '')]) : [cols.map(() => '')];
+  const box = el('div');
+  const table = el('table', 'table');
+  const thead = el('thead'), hr = el('tr');
+  for (const col of cols) hr.append(el('th', '', col.label || '列'));
+  thead.append(hr);
+  const tbody = el('tbody');
+  const emit = () => update(rows.map(r => cols.map((_, c) => String(r[c] ?? ''))));
+  const paintRows = () => {
+    tbody.replaceChildren();
+    rows.forEach((row, rIdx) => {
+      const tr = el('tr');
+      cols.forEach((col, cIdx) => {
+        const td = el('td');
+        const inp = el('input', 'input');
+        inp.type = 'text';
+        inp.value = String(row[cIdx] ?? '');
+        inp.placeholder = col.label || `第 ${cIdx + 1} 列`;
+        inp.setAttribute('aria-label', `第 ${index + 1} 题，第 ${rIdx + 1} 行，${col.label || ''}`);
+        inp.oninput = () => { rows[rIdx][cIdx] = inp.value; emit(); };
+        td.append(inp);
+        tr.append(td);
+      });
+      tbody.append(tr);
+    });
+  };
+  paintRows();
+  table.append(thead, tbody);
+  const ctrl = el('div', 'notice-actions');
+  ctrl.append(
+    btn('添加一行', 'btn-sm', () => { rows.push(cols.map(() => '')); paintRows(); emit(); }),
+    btn('删除末行', 'btn-sm btn-quiet', () => { if (rows.length > 1) { rows.pop(); paintRows(); emit(); } }),
+  );
+  box.append(table, ctrl);
+  return box;
+}
+function renderLabFormSheet(r, draft) {
+  const sheet = el('div', 'lab-form-sheet');
+  const qMap = new Map((r.questions || []).map((q, idx) => [q.id, {q, index: idx}]));
+  const renderedQids = new Set();
+
+  const renderNode = node => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.kind === 'caption') {
+      const cap = el('div', 'lab-caption');
+      renderRich(cap, node.html || '', node.text || '');
+      return cap;
+    }
+    if (node.kind === 'readonly_input') {
+      const wrap = el('div', 'lab-field');
+      wrap.append(el('div', 'lab-label', node.label || ''));
+      const valBox = el('div', 'lab-ro-input');
+      if (node.compt === 'contact' && node.value) {
+        const chip = el('span', 'lab-contact-chip', node.value);
+        valBox.append(chip);
+      } else if (node.value) {
+        valBox.textContent = node.value;
+      } else {
+        valBox.append(el('span', 'lab-empty', '—'));
+      }
+      wrap.append(valBox);
+      return wrap;
+    }
+    if (node.kind === 'readonly_textarea') {
+      const wrap = el('div', 'lab-field');
+      wrap.append(el('div', 'lab-label', node.label || ''));
+      const box = el('div', 'lab-ro-textarea');
+      if (node.html || node.value) renderRich(box, node.html || '', node.value || '');
+      else box.append(el('span', 'lab-empty', '暂无说明'));
+      wrap.append(box);
+      return wrap;
+    }
+    if (node.kind === 'readonly_files') {
+      const wrap = el('div', 'lab-field');
+      wrap.append(el('div', 'lab-label', node.label || ''));
+      const box = el('div', 'lab-ro-files');
+      const valid = (node.files || []).filter(a => /^https?:\/\//i.test(a.url || '') && !PLATFORM_PAGE.test(a.url));
+      if (valid.length) {
+        const row = el('div', 'links');
+        for (const a of valid) row.append(externalLink(a.url, a.name || '查看附件'));
+        box.append(row);
+      } else {
+        box.append(el('span', 'lab-empty', '暂无附件'));
+      }
+      wrap.append(box);
+      return wrap;
+    }
+    if (node.kind === 'question') {
+      const entry = qMap.get(node.question_id);
+      if (!entry) return null;
+      const {q, index} = entry;
+      renderedQids.add(q.id);
+      const art = el('section', 'question lab-form-question');
+      art.id = 'q-' + q.id;
+      const head = el('div', 'lab-q-head');
+      const lbl = el('div', 'lab-label', node.label || q.label || '');
+      const state = el('span', 'q-state');
+      state.id = 'qs-' + q.id;
+      head.append(lbl, state);
+      art.append(head);
+      if (node.tip) art.append(el('p', 'lab-q-tip', node.tip));
+
+      const staleBox = el('div');
+      art.append(staleBox);
+      const paintStale = () => {
+        staleBox.replaceChildren();
+        const a = draft.answers[q.id];
+        const old = changedAnswer(q, a) ? {value: a.value, pending: true} : a?.stale ? {value: a.stale.value} : null;
+        if (!old) return;
+        const box = el('div', 'stale'), title = el('div', 'stale-title');
+        title.append(icon('alert'), el('span', '', old.pending ? '内容结构已变化' : '变化前的旧草稿'));
+        box.append(title, el('div', 'stale-value', showValue(old.value) || '（空）'));
+        box.append(el('p', '', old.pending ? '旧草稿不会自动填入，请重新确认。' : '仅供参考，不会自动填入。'));
+        staleBox.append(box);
+      };
+      paintStale();
+
+      const saved = draft.answers[q.id];
+      const cur = saved && saved.signature === q.signature ? saved.value : null;
+      const update = value => {
+        const a = editable(q, draft);
+        a.value = value;
+        draft.answers[q.id] = a;
+        markDirty(r.key, q.id);
+        paintStale();
+        updateProgress();
+      };
+
+      const onlineFiles = (node.online_files || []).filter(a => /^https?:\/\//i.test(a.url || '') && !PLATFORM_PAGE.test(a.url));
+      if (onlineFiles.length) {
+        const onRow = el('div', 'lab-online-files');
+        onRow.append(el('span', 'lab-online-tag', '平台已传附件：'));
+        const links = el('div', 'links');
+        for (const a of onlineFiles) links.append(externalLink(a.url, a.name || '查看附件'));
+        onRow.append(links);
+        art.append(onRow);
+      }
+      if (node.online_text && !hasValue(cur)) {
+        art.append(el('p', 'lab-online-text', '平台已保存内容：' + node.online_text));
+      }
+
+      if (['single', 'multiple', 'judgment'].includes(q.type)) {
+        art.append(choiceInput(q, index, cur, update));
+      } else if (q.type === 'blank') {
+        art.append(blankInput(q, index, cur, update));
+      } else if (q.type === 'essay') {
+        art.append(essayInput(q, index, cur, update));
+      } else if (q.type === 'table') {
+        art.append(tableInput(q, index, cur, update));
+      }
+      art.append(filesBlock(q, draft, r.key, q.type === 'upload', paintStale));
+      const template = window.HomeworkAI?.templateCard(q, draft, r.key);
+      if (template) art.append(template);
+      return art;
+    }
+    return null;
+  };
+
+  let grid = null;
+  const flushGrid = () => {
+    if (grid && grid.children.length) sheet.append(grid);
+    grid = null;
+  };
+  for (const node of r.form_layout || []) {
+    if (node.kind === 'table') {
+      flushGrid();
+      const wrap = el('div', 'lab-layout-table-wrap');
+      const tbl = el('table', 'lab-layout-table' + (node.bordered !== false ? ' bordered' : ''));
+      const tbody = el('tbody');
+      for (const rowCells of node.rows || []) {
+        const tr = el('tr');
+        for (const cell of rowCells) {
+          const td = el('td');
+          if (cell.colspan > 1) td.colSpan = cell.colspan;
+          if (cell.rowspan > 1) td.rowSpan = cell.rowspan;
+          for (const ch of cell.children || []) {
+            const elChild = renderNode(ch);
+            if (elChild) td.append(elChild);
+          }
+          tr.append(td);
+        }
+        tbody.append(tr);
+      }
+      tbl.append(tbody);
+      wrap.append(tbl);
+      sheet.append(wrap);
+      continue;
+    }
+    const elNode = renderNode(node);
+    if (!elNode) continue;
+    if (!grid) grid = el('div', 'lab-form-grid');
+    const cols = Math.max(1, Math.min(4, Number(node.cols || 1)));
+    const span = Math.round(12 / cols);
+    elNode.style.gridColumn = `span ${span}`;
+    grid.append(elNode);
+  }
+  flushGrid();
+
+  // Safety fallback if any question wasn't placed in form_layout
+  for (const q of r.questions || []) {
+    if (!renderedQids.has(q.id)) {
+      sheet.append(questionCard(q, r.questions.indexOf(q), draft, r.key, r));
+    }
+  }
+  return sheet;
 }
 function formatSize(n) {
   if (!Number.isFinite(n)) return '大小未知';
@@ -3241,7 +3529,7 @@ function renderDock(r) {
   const readySub = labNoQuestions
     ? '点击右侧按钮将自动登录并打开原网页'
     : (isLab
-      ? (r.online_attachments?.length ? '网页已有上传文件，如需替换请打开原网页操作' : '点击“前往交作业”自动上传到网页，随后在网页提交')
+      ? '点击“前往交作业”自动填入/上传到网页，随后在网页确认提交'
       : '填入后需在学习通提交');
   const sub = el('span', blocker && !busy ? 'warn' : '', blocker && !busy ? '暂不能填入：' + blocker : readySub);
   // 文字下方一条细进度条，和题号导航、灵动岛的进度环同步。
@@ -3428,6 +3716,7 @@ function markWatchingSubmission(key) {
     blurred: document.visibilityState === 'hidden' || !document.hasFocus(),
     blurredAt: (document.visibilityState === 'hidden' || !document.hasFocus()) ? now : 0,
   });
+  renderStatus(true);
   if (S.key === cKey && drafts.has(cKey)) renderDetail(r, drafts.get(cKey), true);
 }
 async function triggerSubmissionCheck(key, {auto = false} = {}) {
@@ -3436,6 +3725,7 @@ async function triggerSubmissionCheck(key, {auto = false} = {}) {
   if (auto && S.job.busy) return;
   const seq = ++S.subCheckSeq;
   S.subCheckBusyKey = cKey;
+  renderStatus(true);
   if (S.key === cKey && drafts.has(cKey)) renderDetail(record(), drafts.get(cKey), true);
   try {
     const res = await api('/api/submission-check', {key: cKey, auto});
@@ -3465,6 +3755,7 @@ async function triggerSubmissionCheck(key, {auto = false} = {}) {
     if (!auto) toast('检查提交状态失败：' + e.message, 'error');
   } finally {
     if (S.subCheckBusyKey === cKey) S.subCheckBusyKey = null;
+    renderStatus(true);
     const cur = record();
     if (cur && canonicalKey(cur.key) === cKey && drafts.has(cKey)) renderDetail(cur, drafts.get(cKey), true);
   }
@@ -3476,7 +3767,6 @@ function playSubmittedArchiveAnim(r) {
     const stampEl = el('div', 'submitted-stamp thud', '已提交');
     hero.append(stampEl);
     restartAnim(hero, 'thud');
-    document.getElementById('sub-watch-bar')?.classList.add('ok');
   }
   const srcEl = (S.key === r.key && hero) || document.querySelector(`#assignment-list .item[data-key="${CSS.escape(r.key)}"]`);
   const histTab = document.querySelector('.tab[data-group="history"]');

@@ -767,6 +767,11 @@ def open_assignment(key):
         if record.get('source_kind') == 'lab_report':
             from homework_lab_fill import open_assignment as open_lab
             return open_lab(key)
+        if record.get('source_kind') == 'exam':
+            exam_url = record.get('answer_url') or record.get('work_url') or _entry(record)
+            if exam_url and dom.platform_url(exam_url):
+                b.ensure_chrome(exam_url, app=False)
+                return {'message': '已打开学习通考试页面'}
         if record.get('source_kind') == 'renwu_task' and record.get('answer_url') and dom.platform_url(record['answer_url']):
             b.ensure_chrome(record['answer_url'], app=False)
             return {'message': '已打开学习通分组/实践任务页面'}
@@ -834,6 +839,90 @@ def _local_attachment_files(b, files):
     return resolved
 
 
+def _fill_exam_assignment(b, record, answers):
+    """Fill essay/PDF into an open Chaoxing exam answer tab, or open examnotes safely without bypassing CAPTCHA."""
+    from playwright.sync_api import sync_playwright
+    exam_meta = record.get('exam_meta') or {}
+    exam_id = str(exam_meta.get('exam_id') or '')
+    exam_url = record.get('answer_url') or record.get('work_url') or _entry(record)
+    b.ensure_chrome(app=False)
+    with sync_playwright() as p:
+        context = None
+        try:
+            context = _open_fill_context(p, b)
+            if b.CONNECTED_BROWSER is None:
+                return {'filled': [], 'skipped': [], 'message': '尚未连接到专用学习通窗口，请重新打开后再填入。'}
+            # Look for an already-open exam answering page (reVersionTestStartNew / phone/start)
+            ans_page = None
+            notes_page = None
+            for pg in context.pages:
+                pu = getattr(pg, 'url', '') or ''
+                if not pu or not any(tok in pu.lower() for tok in ('/exam-ans/', '/exam/phone/', '/mooc2/exam/', '/exam/test/')):
+                    continue
+                if exam_id and exam_id not in pu:
+                    # Check hidden input if examId is omitted from URL
+                    try:
+                        has_eid = pg.evaluate('(eid) => !!document.querySelector(`input[value="${eid}"]`)', exam_id)
+                    except Exception:
+                        has_eid = False
+                    if not has_eid:
+                        continue
+                if 'reversionteststartnew' in pu.lower() or '/exam/phone/start' in pu.lower() or '/test/dotest' in pu.lower():
+                    ans_page = pg
+                    break
+                if 'examnotes' in pu.lower() or 'task-exam' in pu.lower():
+                    notes_page = pg
+
+            if ans_page is None:
+                if notes_page is None:
+                    blanks = [pg for pg in context.pages if runtime.is_blank_or_loading_url(getattr(pg, 'url', ''))]
+                    notes_page = blanks[-1] if blanks else context.new_page()
+                    runtime.show_loading_splash(notes_page, record.get('title'))
+                    _activate_page(b, context, notes_page)
+                    if exam_url and dom.platform_url(exam_url):
+                        notes_page.goto(exam_url, wait_until='domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+                else:
+                    _activate_page(b, context, notes_page)
+                    notes_page.wait_for_load_state('domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+                try:
+                    has_captcha = notes_page.evaluate(
+                        '() => document.querySelector("#captchaCheck")?.value === "1" || !!document.querySelector("#captcha")'
+                    )
+                except Exception:
+                    has_captcha = True
+                if has_captcha:
+                    return {
+                        'filled': [], 'skipped': [],
+                        'message': '已打开考试须知页。请在窗口中勾选同意并完成安全验证进入答卷后，再点一次「前往交作业」即可自动填入论文与上传附件。',
+                    }
+                return {
+                    'filled': [], 'skipped': [],
+                    'message': '已打开考试须知页。请在窗口中进入答卷页面后，再点一次「前往交作业」自动填入论文与上传附件。',
+                }
+
+            _activate_page(b, context, ans_page)
+            ans_page.wait_for_load_state('domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+            markup = ans_page.content()
+            questions = dom.parse_questions(markup, ans_page.url) or record.get('questions') or []
+            if not questions:
+                return {'filled': [], 'skipped': [], 'message': '已定位考试答卷页，但暂未识别到题目输入框。'}
+            _wait_for_answer_editors(ans_page, questions, answers)
+            fill_answers = {}
+            for qid, saved in answers.items():
+                if isinstance(saved, dict) and saved.get('files'):
+                    saved = dict(saved)
+                    saved['_local_files'] = _local_attachment_files(b, saved.get('files'))
+                fill_answers[qid] = saved
+            result = fill_page(ans_page, questions, fill_answers)
+            result['message'] = f"已填入 {len(result['filled'])} 题，跳过 {len(result['skipped'])} 题。请在网页核对后自行提交。"
+            return result
+        except Exception as exc:
+            return {'filled': [], 'skipped': [], 'message': '打开或填入失败：' + b.safe_error(exc)}
+        finally:
+            if context is not None:
+                b.close_context(context)
+
+
 def _fill_assignment(key):
     b = _backend()
     record = _record(key)
@@ -847,6 +936,8 @@ def _fill_assignment(key):
     answers = draft.get('answers') or {}
     if not isinstance(answers, dict) or not any(isinstance(v, dict) and (v.get('value') not in (None, '', []) or v.get('files')) for v in answers.values()):
         return {'filled': [], 'skipped': [], 'message': '请先在助手里保存每道题的答案。'}
+    if record.get('source_kind') == 'exam':
+        return _fill_exam_assignment(b, record, answers)
     url = _entry(record)
     if not dom.record_identities(record):
         return {'filled': [], 'skipped': [], 'message': '作业身份尚未核实，请先刷新。'}

@@ -257,7 +257,24 @@
     if (v instanceof Node) { const c = v.cloneNode(true); if (cls) c.classList?.add(...cls.split(' ')); return c; }
     return make('span', cls, String(v));
   }
-  function buildRow(spec, extra, others = []) {
+  // 状态角标：颜色取最严重的一条；只有「正在处理」时显示转圈，不显示数字。
+  const TONE_RANK = {danger: 4, warn: 3, clay: 2, neutral: 1, ok: 0};
+  function badgeInfo(list) {
+    if (!list.length) return null;
+    let tone = 'neutral';
+    for (const s of list) if ((TONE_RANK[s.tone] || 0) > (TONE_RANK[tone] || 0)) tone = s.tone;
+    const spinOnly = list.every(s => s.spin);
+    return {tone, spinOnly, count: list.length};
+  }
+  function buildBadge(b, list) {
+    const n = make('span', 'island-badge tone-' + b.tone + (b.spinOnly ? ' spin' : ''));
+    n.append(iconFactory(b.spinOnly ? 'loader' : b.tone === 'danger' || b.tone === 'warn' ? 'alert' : 'info'));
+    if (!b.spinOnly) n.append(make('span', 'island-badge-n', String(b.count)));
+    n.setAttribute('aria-hidden', 'true');
+    const sr = make('span', 'sr-only', '另有 ' + b.count + ' 条提示：' + list.map(o => [o.title, typeof o.detail === 'string' ? o.detail : '', o.srText || ''].filter(Boolean).join('：')).join('；'));
+    return [n, sr];
+  }
+  function buildRow(spec, extra, others = [], badge = null) {
     const large = !!spec.large;
     const ct = make('div', 'island-ct' + (large ? ' large' : ''));
     ct.append(iconChip(spec, large));
@@ -285,6 +302,7 @@
       // 收进「+N」的状态也写进读屏文字，信息不会因为被折叠而丢失。
       ct.append(make('span', 'sr-only', others.map(o => [o.title, typeof o.detail === 'string' ? o.detail : '', o.srText || ''].filter(Boolean).join('：')).join('；')));
     }
+    if (badge) ct.append(...buildBadge(badge.info, badge.list));
     if (spec.close) {
       const x = make('button', 'island-x');
       x.type = 'button';
@@ -332,6 +350,106 @@
     }
     return ct;
   }
+  // 统一面板（A 方案）：顶部一行时间，下面每条提示只占一行（色点 + 标题 + 简述），
+  // 点一行展开它的详情和按钮。展开过的行记在 openRows 里，状态刷新重绘后仍保持展开。
+  const openRows = new Set();
+  let panelW = 400;
+  function buildStatusRow(item) {
+    const spec = item.spec, key = item.key;
+    const wrap = make('div', 'island-item tone-' + (spec.tone || 'neutral'));
+    const body = spec.panel?.() || null;
+    const detailText = typeof spec.detail === 'string' ? spec.detail : '';
+    const actions = spec.actions?.length && !spec.panelOwnActions ? spec.actions : [];
+    // 没有正文和按钮时，简述就是全部信息：这一行不需要展开。
+    const expandable = !!(body || actions.length || spec.close || detailText.length > 14);
+    const row = make(expandable ? 'button' : 'div', 'island-row');
+    if (expandable) row.type = 'button';
+    row.append(make('span', 'island-dot' + (spec.spin ? ' spin' : '')));
+    if (spec.spin) row.lastChild.append(iconFactory('loader'));
+    row.append(make('span', 'island-title', spec.title));
+    const brief = textOrNode(spec.detail, 'island-sub');
+    if (brief) row.append(brief);
+    const meta = textOrNode(spec.meta, 'island-meta');
+    if (meta) row.append(meta);
+    wrap.append(row);
+    if (spec.srText) wrap.append(make('span', 'sr-only', spec.srText));
+    if (!expandable) return wrap;
+    row.append(make('span', 'island-chev'));
+    row.lastChild.append(iconFactory('chevron'));
+    const more = make('div', 'island-more-body');
+    if (body) { body.classList.add('island-body'); more.append(body); }
+    else if (detailText) more.append(make('div', 'island-body', detailText));
+    if (actions.length || spec.close) {
+      const box = make('div', 'island-actions island-actions-wrap');
+      box.append(...actions);
+      if (spec.close) {
+        const x = make('button', 'island-btn ghost', '关闭');
+        x.type = 'button';
+        x.onclick = e => { e.stopPropagation(); spec.close(); };
+        box.append(x);
+      }
+      more.append(box);
+    }
+    wrap.append(more);
+    // 紧急提示默认展开，其余默认收起；用户手动开合后以用户为准。
+    // 必须是严格的布尔值：classList.toggle 的第二个参数为 undefined 时会变成「切换」。
+    const isOpen = openRows.has(key) || (!openRows.has('!' + key) && (spec.tone === 'danger' || !!spec.block));
+    wrap.classList.toggle('open', isOpen);
+    row.setAttribute('aria-expanded', String(isOpen));
+    row.onclick = e => {
+      e.stopPropagation();
+      const open = !wrap.classList.contains('open');
+      wrap.classList.toggle('open', open);
+      row.setAttribute('aria-expanded', String(open));
+      openRows.delete(open ? '!' + key : key);
+      openRows.add(open ? key : '!' + key);
+      relayout();
+    };
+    return wrap;
+  }
+  // 行开合后只重新量高度，不重建内容（避免闪烁、保留滚动位置）。
+  function relayout() {
+    const cur = [...root.querySelectorAll(':scope > .island-ct.unified')].find(n => !n.classList.contains('leaving'));
+    if (!cur) return;
+    const hostH = root.parentElement?.clientHeight || 600;
+    const maxH = Math.max(160, Math.min(560, hostH - 24));
+    const h = measureNode(cur.cloneNode(true), panelW).h + 2;
+    // 只有内容确实超出最大高度时才允许滚动；否则岛长高的过程中会闪出滚动条。
+    cur.classList.toggle('scroll', h > maxH);
+    target = {w: panelW, h: clamp(h, 60, maxH), r: 22};
+    applyMap(target.w, target.h, target.r);
+    kick();
+  }
+  function buildUnified(idle, items) {
+    // 没有任何提示时只剩时间：改成居中的大号倒计时（solo），不用左右分布的单行时间头。
+    const solo = !items.length && !!idle?.spec.panel;
+    const ct = make('div', 'island-ct island-panel unified' + (solo ? ' solo' : ''));
+    if (idle?.spec.panel) {
+      const sec = make('div', 'island-time');
+      const body = idle.spec.panel();
+      if (body) { body.classList.add('island-body'); sec.append(body); }
+      ct.append(sec);
+    } else if (idlePanel) {
+      const head = make('div', 'island-head');
+      head.append(iconChip({tone: 'neutral', icon: 'clock'}, false), make('span', 'island-title', idlePanel.title));
+      if (idle?.spec.title) head.append(make('span', 'island-meta', idle.spec.title + (idle.spec.detail ? ' · ' + idle.spec.detail : '')));
+      ct.append(head);
+      const body = idlePanel.build();
+      if (body) { body.classList.add('island-body'); ct.append(body); }
+    } else if (idle) {
+      const head = make('div', 'island-head');
+      head.append(iconChip(idle.spec, false), make('span', 'island-title', idle.spec.title));
+      const d = textOrNode(idle.spec.detail, 'island-meta');
+      if (d) head.append(d);
+      ct.append(head);
+    }
+    if (items.length) {
+      const listBox = make('div', 'island-list');
+      for (const it of items) listBox.append(buildStatusRow(it));
+      ct.append(listBox);
+    }
+    return ct;
+  }
   function maxWidth() {
     // 两侧留白由 CSS 变量 --island-gutter 决定：窄屏时给左侧的「列表」返回按钮让出位置。
     const host = root.parentElement, gutter = parseFloat(getComputedStyle(root).getPropertyValue('--island-gutter')) || 12;
@@ -350,7 +468,9 @@
   const idleCache = new Map();
   let statuses = [], idles = [], idleIdx = 0, idlePanel = null, hasContent = false, shownSticky = false;
   let queue = [], notifId = 0;
-  let hover = false, pinned = false, hoverTimer = 0, shownKey = '', lastBaseKey = '';
+  let hover = false, pinned = false, hoverTimer = 0, shownKey = '';
+  const seenStatus = new Set(), seenBlock = new Set();
+  let lastPointerType = 'mouse';
 
   function resolve(list, cache) {
     const seen = new Set(), out = [];
@@ -365,52 +485,87 @@
     return out;
   }
 
+  // 平常是小胶囊：主体是时间（详情页倒计时 / 首页最近截止），状态只以角标出现；
+  // 悬停、点按或紧急状态刚出现时展开成统一面板：时间 + 全部状态、警告与核对提示。
+  // 弹出通知（原 toast）仍短暂占用胶囊，结束后回到时间。
   function render(dir) {
     if (!root) return;
-    const base = statuses[0] || null;
-    const blocking = base?.spec.block;
+    const blocking = statuses.some(s => s.spec.block);
     const notif = !blocking ? queue[0] || null : null;
-    let spec, key;
-    if (notif) { spec = notif.spec; key = 'n' + notif.id; }
-    else if (base) { spec = base.spec; key = 's:' + base.key + ':' + base.stamp; }
-    else if (idles.length) {
-      const it = idles[idleIdx % idles.length];
-      spec = it.spec; key = 'i:' + it.key + ':' + it.stamp;
-      if (idlePanel && !spec.panel) spec = {...spec, panel: idlePanel.build, panelTitle: idlePanel.title};
-    } else { hasContent = false; shownSticky = false; kick(); return; }
+    const idle = idles.length ? idles[idleIdx % idles.length] : null;
+    if (!notif && !statuses.length && !idle) { hasContent = false; shownSticky = false; root.classList.remove('expanded', 'expandable'); kick(); return; }
     hasContent = true;
-    shownSticky = !!spec.sticky;
-    const others = !notif && base ? statuses.slice(1).map(s => s.spec) : [];
-    const canExpand = !!(spec.panel || others.length);
-    const expanded = canExpand && (hover || pinned || !!spec.open);
-    const fullKey = key + (expanded ? ':x' : '') + ':' + others.length;
+    const list = statuses.map(s => s.spec);
+    // 带面板且要求直接打开的通知（例如刷新结果）仍以自己的面板出现。
+    const notifPanel = notif && notif.spec.panel ? notif : null;
+    const canExpand = !!(notifPanel || list.length || idle?.spec.panel || idlePanel);
+    const expanded = canExpand && (hover || pinned || !!notifPanel?.spec.open);
+    // 收起态：通知 > 时间 > （还没有时间可显示时）第一条状态。
+    let compact, compactKey, rest = list;
+    if (notif) { compact = notif.spec; compactKey = 'n' + notif.id; }
+    else if (idle) { compact = idle.spec; compactKey = 'i:' + idle.key + ':' + idle.stamp; }
+    else { compact = {...list[0], large: false}; compactKey = 's:' + statuses[0].key + ':' + statuses[0].stamp; rest = list.slice(1); }
+    const statusSig = statuses.map(s => s.key + ':' + s.stamp).join(',');
+    const idleSig = idle ? idle.key + ':' + idle.stamp : '';
+    let fullKey;
+    // 悬停在带面板的通知上时看通知自己的面板；其余情况都展开统一面板。
+    if (expanded) fullKey = notifPanel ? 'xn' + notifPanel.id : 'xu:' + idleSig + '|' + statusSig;
+    else fullKey = 'c:' + compactKey + '|' + statusSig;
+    shownSticky = !!(idle?.spec.sticky);
     if (fullKey === shownKey) { kick(); return; }
     shownKey = fullKey;
     root.hidden = false;
     root.classList.toggle('expandable', canExpand);
     root.classList.toggle('expanded', expanded);
-    root.dataset.tone = spec.tone || 'neutral';
+    const badge = !notif && rest.length ? {info: badgeInfo(rest), list: rest} : null;
+    root.dataset.tone = badge ? badge.info.tone : compact.tone || 'neutral';
     let node;
+    const hostW = root.parentElement?.clientWidth || 600, hostH = root.parentElement?.clientHeight || 600;
     if (expanded) {
-      const panelSpec = spec.panelTitle ? {...spec, title: spec.panelTitle, meta: spec.panelMeta || null, icon: spec.panelIcon || spec.icon} : spec;
-      node = buildPanel(panelSpec, others);
-      const w = Math.max(200, Math.min(spec.panelWidth || 440, (root.parentElement?.clientWidth || 600) - 24));
-      target = {w, h: Math.max(60, measureNode(node, w).h), r: 22};
+      let w;
+      if (fullKey.startsWith('xn')) {
+        node = buildPanel(notifPanel.spec, []);
+        w = notifPanel.spec.panelWidth || 440;
+      } else {
+        node = buildUnified(idle, statuses);
+        w = list.length ? Math.max(400, ...list.map(s => s.panelWidth || 0)) : idle?.spec.panelWidth || 440;
+      }
+      w = Math.max(200, Math.min(w, hostW - 24));
+      panelW = w;
+      // 状态多时面板不超出主区域，超出部分在面板内滚动。
+      const maxH = Math.max(160, Math.min(560, hostH - 24));
+      // 多留 2px：测量值取整后偶尔比实际少 1px，会凭空出现滚动条。
+      const h = measureNode(node, w).h + 2;
+      node.classList.toggle('scroll', h > maxH);
+      target = {w, h: clamp(h, 60, maxH), r: 22};
     } else {
-      node = buildRow(spec, others.length, others);
+      node = buildRow(compact, 0, [], badge);
       const m = measureNode(node);
-      target = {w: Math.max(spec.large ? 260 : 120, Math.min(maxWidth(), m.w + 2)), h: spec.large ? 60 : 38, r: spec.large ? 26 : 19};
+      const large = !!compact.large && !!notif;
+      target = {w: Math.max(large ? 260 : 120, Math.min(maxWidth(), m.w + 2)), h: large ? 60 : 38, r: large ? 26 : 19};
     }
     // 收起时直接采用新尺寸，下次流下时液体按内容宽度铺开。
     if (tl <= 0) Object.assign(G, target, {vw: 0, vh: 0, vr: 0});
     // 立刻按最终尺寸准备折射贴图：形变过程中只是平滑拉伸，结束时不再切换贴图（避免闪一下）。
     applyMap(target.w, target.h, target.r);
     swapContent(node, dir);
-    const baseKey = notif ? '' : key;
-    if (spec.shake && baseKey && baseKey !== lastBaseKey) shake();
-    lastBaseKey = baseKey;
-    if (spec.alert && alertBox) alertBox.textContent = spec.title + (typeof spec.detail === 'string' && spec.detail ? '。' + spec.detail : '');
+    if (notif && notif.spec.alert && alertBox) alertBox.textContent = notif.spec.title + (typeof notif.spec.detail === 'string' && notif.spec.detail ? '。' + notif.spec.detail : '');
     kick();
+  }
+  // 新出现的状态不会自动展开：岛始终保持小胶囊，靠角标颜色提醒，鼠标移上去才展开。
+  // 断线这类阻断状态刚出现时抖一下胶囊；需要读屏播报的写进 alert 区域。
+  function noteNewStatuses() {
+    let jolt = false;
+    for (const s of statuses) {
+      const id = s.key + ':' + s.stamp;
+      if (seenStatus.has(id)) continue;
+      seenStatus.add(id);
+      if (s.spec.alert && alertBox) alertBox.textContent = s.spec.title + (typeof s.spec.detail === 'string' && s.spec.detail ? '。' + s.spec.detail : '');
+      if (s.spec.block && !seenBlock.has(s.key)) { seenBlock.add(s.key); jolt = true; }
+    }
+    for (const k of [...seenBlock]) if (!statuses.some(s => s.key === k)) seenBlock.delete(k);
+    if (seenStatus.size > 200) seenStatus.clear();
+    if (jolt) shake();
   }
 
   /* ---------- 通知 ---------- */
@@ -497,6 +652,8 @@
   }
   function onClick(e) {
     if (e.target.closest('button, a, input, select')) return;
+    // 鼠标用悬停展开，点击不再「钉住」；钉住只留给没有悬停的触屏。
+    if (lastPointerType !== 'touch') return;
     if (!root.classList.contains('expandable')) return;
     pinned = !pinned;
     render();
@@ -544,8 +701,10 @@
     document.addEventListener('pointerdown', onTouch, {passive: true});
     document.documentElement.addEventListener('pointerleave', onPointerAway);
     window.addEventListener('blur', onPointerAway);
+    root.addEventListener('pointerdown', e => { lastPointerType = e.pointerType || 'mouse'; }, {passive: true});
     root.addEventListener('click', onClick);
-    root.addEventListener('focusin', () => { focusOpen = true; setHover(true); kick(); });
+    // 只有键盘切进来（:focus-visible）才算悬停；鼠标点过行或按钮后焦点留在岛里，不能让岛一直展开。
+    root.addEventListener('focusin', e => { if (!e.target.matches?.(':focus-visible')) return; focusOpen = true; setHover(true); kick(); });
     root.addEventListener('focusout', e => { if (!root.contains(e.relatedTarget)) { focusOpen = false; setHover(false); kick(); } });
     root.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target === root) { e.preventDefault(); pinned = !pinned; render(); } });
     document.addEventListener('click', e => { if (pinned && !root.contains(e.target)) { pinned = false; render(); } });
@@ -562,12 +721,25 @@
     kick();
   }
 
+  // 切换作业时收回：取消钉住、键盘焦点展开和各行的开合记录；鼠标仍在岛上时保持悬停。
+  function collapse() {
+    pinned = false; focusOpen = false;
+    clearTimeout(hoverTimer); hoverTimer = 0;
+    hover = overFace;
+    openRows.clear();
+    if (root?.contains(document.activeElement)) document.activeElement.blur();
+    shownKey = '';
+    render();
+  }
+
   window.Island = {
     init,
     notify,
+    collapse,
     // items: [{key, sig, build: () => spec}]，按优先级排列。sig 不变时沿用上次构建的内容。
     setStatus(items) {
       statuses = resolve(items, statusCache);
+      noteNewStatuses();
       if (!statuses.length) pinned = pinned && !!idlePanel;
       render();
     },
