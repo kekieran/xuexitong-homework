@@ -1900,7 +1900,7 @@ function recordIssueItems() {
       panel: () => el('div', '', r.group_info.status_label),
     })});
   }
-  // 题目未能自动提取：紧凑态只说缺什么，悬停展开看尝试过的读取方式、截图和处理按钮。
+  // 题目未能自动提取：紧凑态只说缺什么；悬停展开灵动岛后，点开这一行才看到尝试过的读取方式、截图和处理按钮。
   if (!r.questions?.length && r.degradation_card) {
     const dc = r.degradation_card, missing = dc.missing_fields || [];
     items.push({key: 'rec-degraded', sig: [r.key, JSON.stringify(dc), S.job.busy, S.online].join('|'), build: () => ({
