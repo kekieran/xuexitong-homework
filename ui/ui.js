@@ -4570,8 +4570,10 @@ function renderFill() {
   }
   if (fillPhase === 'running') {
     stage.append(titled('fill-title', '正在自动填入'));
-    stage.append(el('p', 'sheet-text', '填入期间请勿操作学习通窗口。'));
     const msg = S.job.message || '正在处理…';
+    stage.append(el('p', 'sheet-text', /安全验证/.test(msg)
+      ? '考试需要你先在学习通窗口通过安全验证；进入答卷后会自动填入，无需再点一次。'
+      : '填入期间请勿操作学习通窗口。'));
     const stepIdx = /核|完|存|校验/.test(msg) ? 2 : /写|填|传|第/.test(msg) ? 1 : 0;
     // 竖排步骤清单：完成的打勾，进行中的脉动并在下面显示实时消息，未开始的灰色。
     const steps = el('ol', 'fill-steps');

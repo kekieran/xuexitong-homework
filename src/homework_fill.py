@@ -839,9 +839,198 @@ def _local_attachment_files(b, files):
     return resolved
 
 
+# How long one click of 「前往交作业」 waits for the student to pass the exam
+# notice (agree + security check) before giving up.
+EXAM_ENTRY_WAIT_S = 180
+# How long the exam may have no open tab (between the notice closing and the
+# answer sheet opening) before the wait counts as abandoned.
+EXAM_TAB_LOST_GRACE_S = 5
+
+# Ticks the notice page's "我已阅读并同意" box with a real click so the page's
+# own handlers run. Only an unticked control whose label says 同意/已阅读 is
+# touched; the CAPTCHA and the "进入考试" button are always left to the student.
+_TICK_EXAM_AGREE = r"""() => {
+    const visible = e => !!e && !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    const agreeText = /(已阅读|同意|知晓|承诺)/;
+    const labelText = e => ((e.labels && [...e.labels].map(l => l.innerText).join(' ')) ||
+        e.closest('label')?.innerText || e.parentElement?.innerText || '').slice(0, 200);
+    for (const box of document.querySelectorAll('input[type=checkbox]')) {
+        if (box.disabled || box.checked || !agreeText.test(labelText(box))) continue;
+        const target = visible(box) ? box : (box.labels?.[0] || box.closest('label') || box.nextElementSibling);
+        if (!visible(target)) continue;
+        target.click();
+        return box.checked ? 'ticked' : 'clicked';
+    }
+    // Chaoxing also draws the box as a styled span/i next to the agreement text.
+    for (const el of document.querySelectorAll('[class*=check], [class*=agree], [id*=agree]')) {
+        if (el.matches('input, button, a') || !visible(el)) continue;
+        const text = (el.innerText || el.parentElement?.innerText || '').slice(0, 200);
+        if (!agreeText.test(text) || text.length > 120) continue;
+        if (/(^|\s|-)(checked|active|on|cur|selected)(\s|$)/.test(el.className || '')) return 'already';
+        el.click();
+        return 'clicked';
+    }
+    return '';
+}"""
+
+
+def _find_exam_pages(context, exam_id):
+    """(answer page, notice page) of this exam among the open tabs, either may be None."""
+    ans_page = notes_page = None
+    for pg in list(context.pages):
+        pu = (getattr(pg, 'url', '') or '').lower()
+        if not pu or not any(tok in pu for tok in ('/exam-ans/', '/exam/phone/', '/mooc2/exam/', '/exam/test/')):
+            continue
+        if exam_id and exam_id not in pu:
+            # Check hidden input if examId is omitted from URL
+            try:
+                has_eid = pg.evaluate('(eid) => !!document.querySelector(`input[value="${eid}"]`)', exam_id)
+            except Exception:
+                has_eid = False
+            if not has_eid:
+                continue
+        if 'reversionteststartnew' in pu or '/exam/phone/start' in pu or '/test/dotest' in pu:
+            return pg, notes_page
+        if 'examnotes' in pu or 'task-exam' in pu:
+            notes_page = pg
+            continue
+        # The answer sheet's URL changes between Chaoxing versions (e.g. the
+        # start page redirects to /mooc2/exam/preview), so its questions decide.
+        try:
+            has_questions = pg.evaluate(
+                '() => !!document.querySelector(".questionLi, .singleQuesId, .TiMu")')
+        except Exception:
+            has_questions = False
+        if has_questions and ans_page is None:
+            ans_page = pg
+    return ans_page, notes_page
+
+
+def _wait_for_exam_answer_page(context, exam_id, notes_page, progress):
+    """Tick 同意 on the notice page, then wait for the student to enter the answer sheet.
+
+    Returns (answer page, None), or (None, reason) where reason is 'timeout',
+    'closed' (every tab of this exam was closed) or 'browser_closed'.
+    """
+    ticked = set()
+    deadline = time.monotonic() + EXAM_ENTRY_WAIT_S
+    last_shown = None
+    lost_since = None
+    browser = getattr(context, 'browser', None)
+    while True:
+        # Closing the whole window ends the CDP connection: stop at once instead
+        # of holding the job (and the browser lock) until the timeout.
+        try:
+            if browser is not None and not browser.is_connected():
+                return None, 'browser_closed'
+        except Exception:
+            return None, 'browser_closed'
+        ans_page, current_notes = _find_exam_pages(context, exam_id)
+        if ans_page is not None:
+            return ans_page, None
+        notes_page = current_notes or notes_page
+        if notes_page is not None and notes_page.is_closed():
+            notes_page = None
+        # Entering the exam may close the notice tab a moment before the answer
+        # tab appears, so only give up once no tab has turned up for a few seconds.
+        if notes_page is None:
+            lost_since = lost_since or time.monotonic()
+            if time.monotonic() - lost_since > EXAM_TAB_LOST_GRACE_S:
+                return None, 'closed'
+        else:
+            lost_since = None
+        # Tick once per loaded notice page; a reload (e.g. failed CAPTCHA) gets a new URL/state.
+        mark = (id(notes_page), getattr(notes_page, 'url', ''))
+        if notes_page is not None and mark not in ticked:
+            try:
+                if notes_page.evaluate('() => document.readyState') != 'loading':
+                    notes_page.evaluate(_TICK_EXAM_AGREE)
+                    ticked.add(mark)
+            except Exception:
+                pass
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            return None, 'timeout'
+        if remaining // 10 != last_shown:
+            last_shown = remaining // 10
+            # Wording avoids the UI's step keywords (核/完/存/写/填/传/第) so the
+            # progress sheet stays on its first step while waiting.
+            progress(f'请在学习通窗口勾选同意、通过安全验证并进入答卷（剩余 {remaining} 秒）')
+        # Sync Playwright only takes in browser events (new tabs, navigations,
+        # closed pages, a lost connection) while one of its calls runs;
+        # time.sleep would freeze context.pages, page.url and is_connected().
+        # Waiting for a new tab keeps events flowing even when no tab is open,
+        # and returns early when the answer tab opens.
+        started = time.monotonic()
+        try:
+            context.wait_for_event('page', timeout=1000)
+        except Exception:
+            # Timed out (normal) or the browser went away (checked next loop).
+            rest = 1 - (time.monotonic() - started)
+            if rest > 0.05 and browser is not None and browser.is_connected():
+                time.sleep(rest)
+
+
+def _exam_stem_key(text):
+    """Question text with whitespace and punctuation removed, for cross-page comparison."""
+    return re.sub(r'[\W_]+', '', str(text or ''))
+
+
+def _same_exam_stem(a, b):
+    import difflib
+    ka, kb = _exam_stem_key(a), _exam_stem_key(b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    short, long_ = sorted((ka, kb), key=len)
+    if len(short) < 20:
+        return False
+    # The PC sheet may wrap the stem with a number/type/score heading ("1.（论述题，100分）").
+    if short in long_ and len(short) >= 0.8 * len(long_):
+        return True
+    return difflib.SequenceMatcher(None, ka, kb, autojunk=False).ratio() >= 0.95
+
+
+def _rebind_exam_answers(live_questions, stored_questions, answers):
+    """Carry saved exam answers over to the PC answer sheet's own question signatures.
+
+    Exam questions are read from the phone look-detail page, but filled on the PC
+    answer sheet; the two pages mark the same question up differently, so the
+    markup-based signatures never agree. A saved answer is moved over only when
+    it still matches the stored question it was written for, and that question's
+    text matches a live question with the same id (or, failing that, exactly one
+    live question). Anything else keeps its old signature and is skipped as changed.
+    """
+    stored = {str(q.get('id')): q for q in stored_questions or [] if q.get('id')}
+    live = {str(q.get('id')): q for q in live_questions or [] if q.get('id')}
+    rebound = {}
+    for qid, saved in answers.items():
+        qid = str(qid)
+        old = stored.get(qid)
+        if (not isinstance(saved, dict) or qid in live and live[qid].get('signature') == saved.get('signature')
+                or not old or saved.get('signature') != old.get('signature')):
+            rebound[qid] = saved
+            continue
+        target = live.get(qid) if qid in live and _same_exam_stem(live[qid].get('text'), old.get('text')) else None
+        if target is None and qid not in live:
+            hits = [q for q in live.values() if _same_exam_stem(q.get('text'), old.get('text'))]
+            target = hits[0] if len(hits) == 1 else None
+        if target is None or str(target['id']) in rebound:
+            rebound[qid] = saved
+            continue
+        rebound[str(target['id'])] = dict(saved, signature=target.get('signature'))
+    return rebound
+
+
 def _fill_exam_assignment(b, record, answers):
-    """Fill essay/PDF into an open Chaoxing exam answer tab, or open examnotes safely without bypassing CAPTCHA."""
+    """Fill essay/PDF into the Chaoxing exam answer tab.
+
+    One click: opens the notice page, ticks 同意, waits for the student to pass
+    the security check (never bypassed) and enter the answer sheet, then fills.
+    """
     from playwright.sync_api import sync_playwright
+    progress = getattr(b, 'PROGRESS', lambda message: None)
     exam_meta = record.get('exam_meta') or {}
     exam_id = str(exam_meta.get('exam_id') or '')
     exam_url = record.get('answer_url') or record.get('work_url') or _entry(record)
@@ -852,29 +1041,11 @@ def _fill_exam_assignment(b, record, answers):
             context = _open_fill_context(p, b)
             if b.CONNECTED_BROWSER is None:
                 return {'filled': [], 'skipped': [], 'message': '尚未连接到专用学习通窗口，请重新打开后再填入。'}
-            # Look for an already-open exam answering page (reVersionTestStartNew / phone/start)
-            ans_page = None
-            notes_page = None
-            for pg in context.pages:
-                pu = getattr(pg, 'url', '') or ''
-                if not pu or not any(tok in pu.lower() for tok in ('/exam-ans/', '/exam/phone/', '/mooc2/exam/', '/exam/test/')):
-                    continue
-                if exam_id and exam_id not in pu:
-                    # Check hidden input if examId is omitted from URL
-                    try:
-                        has_eid = pg.evaluate('(eid) => !!document.querySelector(`input[value="${eid}"]`)', exam_id)
-                    except Exception:
-                        has_eid = False
-                    if not has_eid:
-                        continue
-                if 'reversionteststartnew' in pu.lower() or '/exam/phone/start' in pu.lower() or '/test/dotest' in pu.lower():
-                    ans_page = pg
-                    break
-                if 'examnotes' in pu.lower() or 'task-exam' in pu.lower():
-                    notes_page = pg
+            ans_page, notes_page = _find_exam_pages(context, exam_id)
 
             if ans_page is None:
                 if notes_page is None:
+                    progress('正在打开考试须知页…')
                     blanks = [pg for pg in context.pages if runtime.is_blank_or_loading_url(getattr(pg, 'url', ''))]
                     notes_page = blanks[-1] if blanks else context.new_page()
                     runtime.show_loading_splash(notes_page, record.get('title'))
@@ -884,21 +1055,15 @@ def _fill_exam_assignment(b, record, answers):
                 else:
                     _activate_page(b, context, notes_page)
                     notes_page.wait_for_load_state('domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
-                try:
-                    has_captcha = notes_page.evaluate(
-                        '() => document.querySelector("#captchaCheck")?.value === "1" || !!document.querySelector("#captcha")'
-                    )
-                except Exception:
-                    has_captcha = True
-                if has_captcha:
-                    return {
-                        'filled': [], 'skipped': [],
-                        'message': '已打开考试须知页。请在窗口中勾选同意并完成安全验证进入答卷后，再点一次「前往交作业」即可自动填入论文与上传附件。',
-                    }
-                return {
-                    'filled': [], 'skipped': [],
-                    'message': '已打开考试须知页。请在窗口中进入答卷页面后，再点一次「前往交作业」自动填入论文与上传附件。',
-                }
+                ans_page, why = _wait_for_exam_answer_page(context, exam_id, notes_page, progress)
+                if ans_page is None:
+                    message = {
+                        'browser_closed': '学习通窗口已关闭，已停止等待。需要填入时再点一次「前往交作业」。',
+                        'closed': '考试页面已关闭，已停止等待。需要填入时再点一次「前往交作业」。',
+                    }.get(why, f'等待 {EXAM_ENTRY_WAIT_S // 60} 分钟仍未进入答卷页。'
+                               '请在窗口中完成安全验证进入答卷后，再点一次「前往交作业」。')
+                    return {'filled': [], 'skipped': [], 'message': message}
+                progress('已进入答卷页，正在填入…')
 
             _activate_page(b, context, ans_page)
             ans_page.wait_for_load_state('domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
@@ -906,6 +1071,7 @@ def _fill_exam_assignment(b, record, answers):
             questions = dom.parse_questions(markup, ans_page.url) or record.get('questions') or []
             if not questions:
                 return {'filled': [], 'skipped': [], 'message': '已定位考试答卷页，但暂未识别到题目输入框。'}
+            answers = _rebind_exam_answers(questions, record.get('questions'), answers)
             _wait_for_answer_editors(ans_page, questions, answers)
             fill_answers = {}
             for qid, saved in answers.items():
