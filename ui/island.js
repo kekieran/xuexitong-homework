@@ -223,7 +223,13 @@
     if (reduced()) return;
     root.animate([0, -7, 6, -4, 2, 0].map(x => ({translate: x + 'px 0'})), {duration: 460, delay: 240, easing: 'ease-out'});
   }
-  function swapContent(node, dir) {
+  function swapContent(node, dir, instant = false) {
+    if (instant) {
+      // 同一项内容只是数字、文字或进度变了：原地替换，不做淡出淡入，避免闪烁。
+      root.querySelectorAll(':scope > .island-ct').forEach(old => { if (!old.classList.contains('leaving')) old.remove(); });
+      root.append(node);
+      return;
+    }
     root.querySelectorAll(':scope > .island-ct').forEach(old => {
       if (old.classList.contains('leaving')) return;
       old.classList.add('leaving');
@@ -468,7 +474,7 @@
   const idleCache = new Map();
   let statuses = [], idles = [], idleIdx = 0, idlePanel = null, hasContent = false, shownSticky = false;
   let queue = [], notifId = 0;
-  let hover = false, pinned = false, hoverTimer = 0, shownKey = '';
+  let hover = false, pinned = false, hoverTimer = 0, shownKey = '', shownIdentity = '', swappedAt = 0;
   const seenStatus = new Set(), seenBlock = new Set();
   let lastPointerType = 'mouse';
 
@@ -514,6 +520,14 @@
     shownSticky = !!(idle?.spec.sticky);
     if (fullKey === shownKey) { kick(); return; }
     shownKey = fullKey;
+    // 只有显示的“是哪一项”变了（新通知、轮播换项、展开/收起）才播放切换动画；
+    // 同一项的内容更新（作答进度、刷新进度文字、角标数量）原地替换。
+    const identity = expanded ? (notifPanel ? 'xn' + notifPanel.id : 'xu') : compactKey.replace(/:\d+$/, '');
+    // 上一次切换动画还没播完（例如切换作业时先收回、紧接着换成新作业的数据）就继续用动画，不把它截断。
+    const instant = identity === shownIdentity && performance.now() - swappedAt > 700
+      && !!root.querySelector(':scope > .island-ct:not(.leaving)');
+    shownIdentity = identity;
+    if (!instant) swappedAt = performance.now();
     root.hidden = false;
     root.classList.toggle('expandable', canExpand);
     root.classList.toggle('expanded', expanded);
@@ -548,7 +562,7 @@
     if (tl <= 0) Object.assign(G, target, {vw: 0, vh: 0, vr: 0});
     // 立刻按最终尺寸准备折射贴图：形变过程中只是平滑拉伸，结束时不再切换贴图（避免闪一下）。
     applyMap(target.w, target.h, target.r);
-    swapContent(node, dir);
+    swapContent(node, dir, instant);
     if (notif && notif.spec.alert && alertBox) alertBox.textContent = notif.spec.title + (typeof notif.spec.detail === 'string' && notif.spec.detail ? '。' + notif.spec.detail : '');
     kick();
   }
@@ -729,6 +743,7 @@
     openRows.clear();
     if (root?.contains(document.activeElement)) document.activeElement.blur();
     shownKey = '';
+    shownIdentity = '';  // 换了一份作业：按新内容播放切换动画
     render();
   }
 
