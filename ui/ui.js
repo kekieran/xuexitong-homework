@@ -2108,7 +2108,10 @@ function renderStatus(force = false) {
   renderBanners();
   renderIdle();
   const r = record();
-  // 当前作业的读取失败、退回原因、小组状态等提示已移到灵动岛：这里让岛按最新的作业数据再刷新一次。
+  // 不能省：灵动岛已有状态时，Island.setIdle 只更新倒计时数据、不重绘；
+  // 这里再设一次状态才会让岛按 renderIdle 刚换上的这份作业倒计时重绘。
+  // 也不能把 renderIdle 挪到前面合并成一次：renderIdle 切换作业时会收起灵动岛，
+  // 放在后面才会让新出现的紧急提示照常自动展开。
   if (r) renderBanners();
   window.HomeworkAI?.lockInputs(r);
   if (r && drafts.has(r.key)) { renderDock(r); renderReading(r); }

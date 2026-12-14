@@ -816,33 +816,39 @@ _DEFAULT_OPEN_CONTEXT = open_context
 _DEFAULT_CLOSE_CONTEXT = close_context
 
 def request(context, url, **kwargs):
+    """GET ``url``; one retry after 0.5 s for failures that may pass on a second try.
+
+    * HTTP 429/503, and risk errors raised by the client: retried once, then raised
+      as RateLimitedError / ChallengeRequiredError.
+    * Other HTTP 4xx except 408: fail at once (retrying cannot help).
+    * HTTP 5xx, 408 and network errors: retried once, then RuntimeError with a
+      redacted message (safe_error), never the raw client error.
+    """
     for attempt in range(2):
         response = None
         try:
             response = context.request.get(url, timeout=15000, **kwargs)
-            if response.status >= 400:
-                status = response.status
-                http_pool.dispose_response(response)
-                if status in (429, 503):
-                    raise http_pool.RateLimitedError(f'请求过于频繁（HTTP {status}）')
-                raise RuntimeError(f'服务器返回 HTTP {status}')
-            return response
+            status = response.status
         except (http_pool.RateLimitedError, http_pool.ChallengeRequiredError):
-            http_pool.dispose_response(response)
             if attempt:
                 raise
             time.sleep(0.5)
+            continue
         except Exception as exc:
             http_pool.dispose_response(response)
-            msg = str(exc)
-            m_st = re.search(r'服务器返回 HTTP (\d{3})', msg)
-            if m_st:
-                code = int(m_st.group(1))
-                if 400 <= code < 500 and code not in (408, 429):
-                    raise RuntimeError(safe_error(exc)) from None
             if attempt:
                 raise RuntimeError(safe_error(exc)) from None
             time.sleep(0.5)
+            continue
+        if status < 400:
+            return response
+        http_pool.dispose_response(response)
+        if status in (429, 503):
+            if attempt:
+                raise http_pool.RateLimitedError(f'请求过于频繁（HTTP {status}）')
+        elif (400 <= status < 500 and status != 408) or attempt:
+            raise RuntimeError(f'服务器返回 HTTP {status}')
+        time.sleep(0.5)
 
 def fetch_html(context, url):
     if not dom.platform_url(url):

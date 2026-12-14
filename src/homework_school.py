@@ -161,14 +161,6 @@ def save_config(config):
         return normalized
 
 
-def clear_config():
-    with _CONFIG_LOCK:
-        try:
-            _config_path().unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
 def sync_account(username):
     username = collapse_whitespace(username)
     cfg = load_config()
@@ -722,14 +714,3 @@ def discover_school(context, state=None, username=None):
         cfg['asset_hosts'] = []
 
     return save_config(cfg)
-
-
-def public_info():
-    cfg = load_config()
-    return {
-        'mode': cfg['mode'],
-        'fid': cfg['fid'],
-        'school_name': cfg['school_name'],
-        'school_origin': cfg['school_origin'],
-        'has_school_site': has_school_site(),
-    }
