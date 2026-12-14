@@ -48,10 +48,6 @@ def _literal_concat(expression, values):
     return html.unescape(output)
 
 
-def _norm_title(value):
-    return re.sub(r'[《》<>（）()\[\]【】\s:：—_-]+', '', str(value or '')).casefold()
-
-
 def _extract_getallwork_li_rows(root, base_url):
     """Parse all assignment <li>/<tr > rows on /getAllWork (including expired/submitted items)."""
     items = []
@@ -111,7 +107,7 @@ def _match_getallwork_li_row(record, markup, url, fetch_html, context):
     host = dom.platform_host(urlsplit(url).hostname)
     prefix = f'{host}:{course}:{clazz}:'
     wanted_nums = {x.split(':')[-1] for x in expected if x.startswith(prefix) and x.split(':')[-2] in {'taskrefid', 'workid'}}
-    rec_title = _norm_title(record.get('title'))
+    rec_title = shared.compact_title(record.get('title'))
 
     pages = [(markup, url)]
     visited_urls = {url}
@@ -134,7 +130,7 @@ def _match_getallwork_li_row(record, markup, url, fetch_html, context):
         if len(id_hits) == 1:
             return id_hits[0]
         if rec_title:
-            title_hits = [r for r in rows if _norm_title(r['title']) == rec_title]
+            title_hits = [r for r in rows if shared.compact_title(r['title']) == rec_title]
             if len(title_hits) == 1:
                 return title_hits[0]
         return None

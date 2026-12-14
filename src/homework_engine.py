@@ -59,7 +59,8 @@ def now_iso():
     return shared.iso_timestamp()
 
 def normalize(value):
-    return re.sub(r'[《》<>（）()\[\]【】\s:：—_-]+', '', unicodedata.normalize('NFKC', value or '')).casefold()
+    """NFKC 归一化（全角转半角等）后再按 shared.compact_title 去掉标点比较。"""
+    return shared.compact_title(unicodedata.normalize('NFKC', value or ''))
 
 _SENSITIVE_QS_RE = re.compile(r'([?&](?:enc|token|password|passwd|pwd|cookie|sessionid|jsessionid|uname|username|account|phone|mobile)=)([^&#\s"\']+)', re.I)
 _SENSITIVE_HDR_RE = re.compile(r'((?:Cookie|Set-Cookie|Authorization)\s*:\s*)([^\r\n]+)', re.I)

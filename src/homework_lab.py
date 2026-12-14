@@ -1170,6 +1170,41 @@ def _extract_template_attachments(data, fill, origin):
     return result
 
 
+def _check_report_identity(data, target):
+    """Reject a detail response that is not a dict or belongs to another report or school."""
+    if not isinstance(data, dict):
+        raise RuntimeError('作业详情结构无法识别，已有内容已保留')
+    reported_id = _first(data, 'reportId', 'id')
+    if reported_id is not None and str(reported_id) != target['report_id']:
+        raise RuntimeError('作业详情身份不一致，已有内容已保留')
+    reported_fid = _first(data, 'fid', 'deptId')
+    if reported_fid is not None and str(reported_fid) != target['fid']:
+        raise RuntimeError('作业所属学校不一致，已有内容已保留')
+
+
+def _get_or_none(context, target, endpoint, params):
+    """Optional type-1 form read: any failure means "not available" (None)."""
+    try:
+        return _get(context, target['origin'], endpoint, params)
+    except Exception:
+        return None
+
+
+def _edit_form_url(context, target, bind_form_id, fill_id):
+    """Ask for the type-1 office form's edit URL; '' when it is unavailable."""
+    try:
+        res = _get(context, target['origin'], 'edit_form', {
+            'formId': bind_form_id, 'fillId': fill_id or 0, 'deptId': target['fid'],
+        })
+        if isinstance(res, str):
+            return res.strip()
+        if isinstance(res, dict) and res.get('url'):
+            return str(res['url']).strip()
+    except Exception:
+        return ''
+    return ''
+
+
 def read_report(context, record):
     """Return current metadata and genuine fields, without mutating cached content.
 
@@ -1198,58 +1233,26 @@ def read_report(context, record):
                 if hint_type == '3' else None
             )
             if hint_type == '1' and hint_bind:
-                def _pre_ff():
-                    try:
-                        return _get(context, target['origin'], 'form_fields', {'reportId': target['report_id'], 'deptId': target['fid']})
-                    except Exception:
-                        return None
-                def _pre_ffd():
-                    try:
-                        return _get(context, target['origin'], 'fill_form_data', {'fillId': hint_fill, 'deptId': target['fid']})
-                    except Exception:
-                        return None
-                def _pre_eu():
-                    try:
-                        res = _get(context, target['origin'], 'edit_form', {
-                            'formId': hint_bind, 'fillId': hint_fill or 0, 'deptId': target['fid'],
-                        })
-                        if isinstance(res, str):
-                            return res.strip()
-                        if isinstance(res, dict) and res.get('url'):
-                            return str(res['url']).strip()
-                    except Exception:
-                        return ''
-                    return ''
+                # Prefetch the type-1 form pieces with the ids cached on the record;
+                # they are reused below only when the fresh ids still match.
                 def _pre_office():
                     try:
                         return _office_form_schema(context, hint_edit_url, origin=target['origin'])
                     except Exception:
                         return None
-                f_pre_ff = pool.submit(_pre_ff)
-                f_pre_ffd = pool.submit(_pre_ffd) if hint_fill else None
-                f_pre_eu = pool.submit(_pre_eu) if not hint_edit_url else None
+                f_pre_ff = pool.submit(_get_or_none, context, target, 'form_fields',
+                                       {'reportId': target['report_id'], 'deptId': target['fid']})
+                f_pre_ffd = pool.submit(_get_or_none, context, target, 'fill_form_data',
+                                        {'fillId': hint_fill, 'deptId': target['fid']}) if hint_fill else None
+                f_pre_eu = pool.submit(_edit_form_url, context, target, hint_bind, hint_fill) if not hint_edit_url else None
                 f_pre_office = pool.submit(_pre_office) if hint_edit_url else None
             data = f_report.result()
-            if not isinstance(data, dict):
-                raise RuntimeError('作业详情结构无法识别，已有内容已保留')
-            reported_id = _first(data, 'reportId', 'id')
-            if reported_id is not None and str(reported_id) != target['report_id']:
-                raise RuntimeError('作业详情身份不一致，已有内容已保留')
-            reported_fid = _first(data, 'fid', 'deptId')
-            if reported_fid is not None and str(reported_fid) != target['fid']:
-                raise RuntimeError('作业所属学校不一致，已有内容已保留')
+            _check_report_identity(data, target)
             fill = f_fill.result()
     else:
         f_instr = f_child = None
         data = _get(context, target['origin'], 'report', {'id': target['report_id'], 'deptId': target['fid']})
-        if not isinstance(data, dict):
-            raise RuntimeError('作业详情结构无法识别，已有内容已保留')
-        reported_id = _first(data, 'reportId', 'id')
-        if reported_id is not None and str(reported_id) != target['report_id']:
-            raise RuntimeError('作业详情身份不一致，已有内容已保留')
-        reported_fid = _first(data, 'fid', 'deptId')
-        if reported_fid is not None and str(reported_fid) != target['fid']:
-            raise RuntimeError('作业所属学校不一致，已有内容已保留')
+        _check_report_identity(data, target)
         fill = _get(context, target['origin'], 'fill', {'reportId': target['report_id'], 'deptId': target['fid']})
     if not isinstance(fill, dict):
         raise RuntimeError('当前作答信息无法识别，已有内容已保留')
@@ -1337,35 +1340,8 @@ def read_report(context, record):
         except Exception:
             defaults = None
 
-        def _safe_form_fields():
-            try:
-                return _get(context, target['origin'], 'form_fields', {'reportId': target['report_id'], 'deptId': target['fid']})
-            except Exception:
-                return None
-
-        def _safe_fill_form_data():
-            if not fill_id:
-                return None
-            try:
-                return _get(context, target['origin'], 'fill_form_data', {'fillId': fill_id, 'deptId': target['fid']})
-            except Exception:
-                return None
-
-        def _safe_edit_url():
-            if not bind_form_id:
-                return ''
-            try:
-                res = _get(context, target['origin'], 'edit_form', {
-                    'formId': bind_form_id, 'fillId': fill_id or 0, 'deptId': target['fid'],
-                })
-                if isinstance(res, str):
-                    return res.strip()
-                if isinstance(res, dict) and res.get('url'):
-                    return str(res['url']).strip()
-            except Exception:
-                return ''
-            return ''
-
+        form_fields_params = {'reportId': target['report_id'], 'deptId': target['fid']}
+        fill_form_params = {'fillId': fill_id, 'deptId': target['fid']}
         if bind_form_id and concurrent:
             reuse_bind = (bind_form_id == hint_bind)
             reuse_fill = (fill_id == hint_fill)
@@ -1376,9 +1352,10 @@ def read_report(context, record):
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     f_defaults = pool.submit(_get, context, target['origin'], 'instructions', {
                         'reportId': target['report_id'], 'deptId': target['fid'], 'isTemplateAnswer': 'false'}) if defaults is None else None
-                    f_ff = pool.submit(_safe_form_fields) if need_ff else f_pre_ff
-                    f_ffd = pool.submit(_safe_fill_form_data) if need_ffd else f_pre_ffd
-                    f_eu = pool.submit(_safe_edit_url) if need_eu else f_pre_eu
+                    f_ff = pool.submit(_get_or_none, context, target, 'form_fields', form_fields_params) if need_ff else f_pre_ff
+                    # need_ffd already implies a fill id.
+                    f_ffd = pool.submit(_get_or_none, context, target, 'fill_form_data', fill_form_params) if need_ffd else f_pre_ffd
+                    f_eu = pool.submit(_edit_form_url, context, target, bind_form_id, fill_id) if need_eu else f_pre_eu
                     if f_defaults is not None:
                         try:
                             defaults = f_defaults.result()
@@ -1399,9 +1376,9 @@ def read_report(context, record):
                 except Exception:
                     pass
             if bind_form_id:
-                raw_fields_resp = _safe_form_fields()
-                fill_form_data = _safe_fill_form_data()
-                edit_url = _safe_edit_url()
+                raw_fields_resp = _get_or_none(context, target, 'form_fields', form_fields_params)
+                fill_form_data = _get_or_none(context, target, 'fill_form_data', fill_form_params) if fill_id else None
+                edit_url = _edit_form_url(context, target, bind_form_id, fill_id)
             else:
                 raw_fields_resp = None
                 fill_form_data = None

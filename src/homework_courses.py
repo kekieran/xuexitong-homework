@@ -711,10 +711,6 @@ def archive_past_semester_records(
 # Four-tier course name resolver
 # ---------------------------------------------------------------------------
 
-def _norm_course_text(value: str) -> str:
-    return re.sub(r'[《》<>（）()\[\]【】\s:：—_-]+', '', str(value or '')).casefold()
-
-
 def match_catalog_course(record: dict, catalog: list[dict] | None) -> dict | None:
     """Cross-verify and match a record to a catalog course using IDs, cpi, course/class/teacher."""
     if not isinstance(record, dict) or not catalog:
@@ -732,9 +728,9 @@ def match_catalog_course(record: dict, catalog: list[dict] | None) -> dict | Non
         if not rec_cpi and raw:
             q = parse_qs(urlsplit(raw).query)
             rec_cpi = str((q.get('cpi') or q.get('personid') or [''])[0]).strip()
-    rec_name = _norm_course_text(record.get('course') or record.get('course_name') or '')
-    rec_class = _norm_course_text(record.get('class_name') or '')
-    rec_teacher = _norm_course_text(record.get('teacher') or '')
+    rec_name = shared.compact_title(record.get('course') or record.get('course_name') or '')
+    rec_class = shared.compact_title(record.get('class_name') or '')
+    rec_teacher = shared.compact_title(record.get('teacher') or '')
 
     best = None
     best_score = 0
@@ -753,16 +749,16 @@ def match_catalog_course(record: dict, catalog: list[dict] | None) -> dict | Non
             score += 35
         if rec_cpi and cpi and cpi == rec_cpi:
             score += 20
-        cname = _norm_course_text(item.get('course_name') or '')
+        cname = shared.compact_title(item.get('course_name') or '')
         if rec_name and cname:
             if rec_name == cname:
                 score += 25
             elif rec_name in cname or cname in rec_name:
                 score += 12
-        it_class = _norm_course_text(item.get('class_name') or '')
+        it_class = shared.compact_title(item.get('class_name') or '')
         if rec_class and it_class and (rec_class == it_class or rec_class in it_class):
             score += 10
-        it_teacher = _norm_course_text(item.get('teacher') or '')
+        it_teacher = shared.compact_title(item.get('teacher') or '')
         if rec_teacher and it_teacher and (rec_teacher == it_teacher or rec_teacher in it_teacher):
             score += 10
         if score > best_score:

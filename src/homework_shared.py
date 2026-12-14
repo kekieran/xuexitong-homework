@@ -49,6 +49,7 @@ from typing import Any
 
 __all__ = [
     'collapse_whitespace',
+    'compact_title',
     'iso_timestamp',
     'read_json_file',
     'write_json_file',
@@ -77,6 +78,28 @@ def collapse_whitespace(value: Any) -> str:
     ``homework_dom.clean_text`` 不是等价替代：它只折叠 ``[ \\t\\xa0]+``，保留换行。
     """
     return WHITESPACE_RUN.sub(' ', str(value or '')).strip()
+
+
+# 书名号、各种括号、空白、冒号、破折号、下划线和连字符：比较标题时视为噪声。
+TITLE_NOISE = re.compile(r'[《》<>（）()\[\]【】\s:：—_-]+')
+
+
+def compact_title(value: Any) -> str:
+    """去掉标题里的标点和空白再 casefold，用于作业标题、课程名的宽松比较。
+
+    参数：
+        value: 任意值；假值先变成空串，与 ``str(value or '')`` 的既有写法一致。
+
+    返回：
+        只剩文字的比较键，例如 ``'《实验一》 报告'`` → ``'实验一报告'``。
+
+    异常行为：不抛异常。
+
+    依据：``homework_courses`` 的课程名匹配与 ``homework_navigation`` 的作业标题
+    匹配原先各写了一份同样的正则。``homework_engine.normalize`` 在此之前还要先做
+    NFKC 归一化（全角转半角等），规则更宽，所以它调用本函数而不是被本函数替代。
+    """
+    return TITLE_NOISE.sub('', str(value or '')).casefold()
 
 
 def iso_timestamp(value: datetime | None = None, *, timespec: str = 'seconds') -> str:
