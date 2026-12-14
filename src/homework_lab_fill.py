@@ -335,7 +335,7 @@ def _office_ueditor_set(page, elem, html_val, timeout=45):
                 except Exception:
                     pass
             next_click = now + 4
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(100)
     return bool(elem.evaluate(
         """(root, html) => {
             const e = (""" + _UE_FOR_ROOT_JS + """)(root);
@@ -352,7 +352,75 @@ def _office_ueditor_set(page, elem, html_val, timeout=45):
     ))
 
 
-def _fill_type1_office_form(page, context, fresh, questions, answers, local_files, *, submit=False):
+# The office form's rich-text field loads ~30 UEditor scripts/styles one after
+# another (each waits for the previous script's onload).  They are served with
+# ETag + must-revalidate, so every fill pays one round trip per file in series.
+# Remember the fixed URLs seen last time and preload them in parallel as soon
+# as the form document starts; the page's own <script>/<link> tags then reuse
+# the preloaded responses.  URLs are learned at runtime, never hard-coded.
+_PRELOAD_HOSTS = ('noteyd.chaoxing.com', 'sharewh.chaoxing.com')
+_PRELOAD_LIMIT = 80
+_preload_memory = []
+
+_PRELOAD_INIT_JS = """(urls) => {
+    if (location.hostname !== 'office.chaoxing.com' || !location.pathname.startsWith('/apps/forms/')) return;
+    const add = () => {
+        const parent = document.head || document.documentElement;
+        if (!parent) return false;
+        for (const url of urls) {
+            const link = document.createElement('link');
+            link.rel = 'preload';
+            link.as = /\\.css(\\?|$)/.test(url) ? 'style' : 'script';
+            link.href = url;
+            parent.appendChild(link);
+        }
+        return true;
+    };
+    if (!add()) document.addEventListener('readystatechange', add, {once: true});
+}"""
+
+
+def _valid_preload_url(url):
+    try:
+        parsed = urlsplit(str(url))
+    except ValueError:
+        return False
+    # Skip cache-busting timestamps (?_t=<ms>): they never repeat.
+    return (parsed.scheme == 'https' and parsed.hostname in _PRELOAD_HOSTS
+            and parsed.path.endswith(('.js', '.css'))
+            and not any(len(v) >= 12 and v.isdigit() for vals in parse_qs(parsed.query).values() for v in vals))
+
+
+def _load_preload_urls(store):
+    urls = list(_preload_memory)
+    if not urls and store is not None:
+        try:
+            urls = json.loads(Path(store).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            urls = []
+    return [u for u in urls if isinstance(u, str) and _valid_preload_url(u)][:_PRELOAD_LIMIT] if isinstance(urls, list) else []
+
+
+def _remember_preload_urls(page, store):
+    try:
+        seen = page.evaluate("""() => performance.getEntriesByType('resource')
+            .filter(e => e.initiatorType === 'script' || e.initiatorType === 'link')
+            .map(e => e.name)""")
+    except Exception:
+        return
+    urls = list(dict.fromkeys(u for u in seen if _valid_preload_url(u)))[:_PRELOAD_LIMIT]
+    if not urls:
+        return
+    _preload_memory[:] = urls
+    if store is not None:
+        try:
+            Path(store).write_text(json.dumps(urls, ensure_ascii=False), encoding='utf-8')
+        except OSError:
+            pass
+
+
+def _fill_type1_office_form(page, context, fresh, questions, answers, local_files, *, submit=False,
+                            preload_store=None):
     """Open office.chaoxing.com edit/apply page via precast POST and fill all editable fields."""
     details = fresh.get('lab_report') or {}
     origin = details.get('origin') or lab.DEFAULT_ORIGIN
@@ -376,8 +444,15 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
     except Exception:
         defaults = []
 
-    # Open lab host first or submit precast POST directly on blank/lab page so origin cookies apply.
-    page.goto(origin + '/lab/', wait_until='domcontentloaded', timeout=20000)
+    preload = _load_preload_urls(preload_store)
+    if preload:
+        try:
+            page.add_init_script(script=f'({_PRELOAD_INIT_JS})({json.dumps(preload)})')
+        except Exception:
+            pass
+    # Submit the precast POST from a lab-origin document.  Only the committed
+    # document is needed for that, not the whole lab single-page app.
+    page.goto(origin + '/lab/', wait_until='commit', timeout=20000)
     precast_json = json.dumps({'data': defaults if isinstance(defaults, list) else []}, ensure_ascii=False)
     page.evaluate(
         """([actionUrl, precastValue]) => {
@@ -388,17 +463,18 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
             ta.name = 'precast';
             ta.value = precastValue;
             form.appendChild(ta);
-            document.body.appendChild(form);
+            (document.body || document.documentElement).appendChild(form);
             form.submit();
         }""",
         [edit_url, precast_json],
     )
+    page.wait_for_url(lambda url: urlsplit(url).hostname != urlsplit(origin).hostname, timeout=25000)
     page.wait_for_load_state('domcontentloaded', timeout=25000)
     # Wait for office.chaoxing.com Vue form container
-    page.locator('.form-item, .el-form-item, .preview-content, [data-compt], .submit-btn, button').first.wait_for(
+    page.locator('li.fsw-ul-item, .form-item, .el-form-item, .preview-content, [data-compt], .submit-btn, button').first.wait_for(
         state='attached', timeout=15000
     )
-    time.sleep(0.8)
+    time.sleep(0.2)
 
     # If landed on preview page with an edit button ("编辑" / "修改"), switch to editable state.
     if '/fore/preview' in (page.url or '').lower():
@@ -413,7 +489,10 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
                 pass
 
     filled, skipped = [], []
-    for q in questions:
+    # Rich-text editors keep loading in the background; handle the other
+    # fields (attachment uploads etc.) first so that time overlaps.
+    ordered = sorted(questions, key=lambda item: str((item.get('lab_field') or {}).get('compt') or '').lower() == 'richtext')
+    for q in ordered:
         qid = str(q.get('id') or '')
         saved = answers.get(qid)
         if not isinstance(saved, dict):
@@ -476,6 +555,8 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
                     ueditor = _office_ueditor_set(page, elem, html_val)
                     if ueditor is not None:
                         did = ueditor
+                        if ueditor:
+                            _remember_preload_urls(page, preload_store)
                     else:
                         did = bool(elem.evaluate(
                         """(root, [plainText, htmlStr]) => {
@@ -648,7 +729,8 @@ def fill_assignment(key):
                     if not matches:
                         runtime.show_loading_splash(page, fresh.get('title') or record.get('title'))
                     standard._activate_page(backend, context, page)
-                    result = _fill_type1_office_form(page, context, fresh, patch['questions'], answers, local, submit=False)
+                    result = _fill_type1_office_form(page, context, fresh, patch['questions'], answers, local, submit=False,
+                                                     preload_store=backend.DATA_DIR / 'office_editor_preload.json')
                     result['message'] = f"已填入 {len(result['filled'])} 项，跳过 {len(result['skipped'])} 项。请在网页检查后自行提交。"
                     return result
                 matches = [page for page in context.pages if _page_matches(fresh, page.url)]

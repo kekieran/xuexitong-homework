@@ -5602,12 +5602,23 @@ async function poll() {
   renderStatus();
   schedulePoll(S.job.busy ? (S.job.action === 'login' ? 250 : 500) : 2000);
 }
+// Each launch refreshes once, exactly like pressing 刷新.  sessionStorage
+// lives as long as this window, so an in-place page reload does not repeat it.
+function autoRefreshOnLaunch() {
+  try {
+    if (sessionStorage.getItem('homework-launch-refreshed')) return;
+    sessionStorage.setItem('homework-launch-refreshed', '1');
+  } catch {}
+  if (S.job.busy || !S.online || S.auth?.state !== 'logged_in') return;
+  startAction('refresh').catch(() => {});
+}
 async function boot() {
   S.loadError = null;
   renderList();
   try {
     const data = await load();
     S.revision = data.job.revision;
+    autoRefreshOnLaunch();
   } catch (e) {
     S.loadError = e.message;
     S.serverLost = !!e.offline;
