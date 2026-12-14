@@ -351,14 +351,6 @@ def should_import(candidate, now=None, existing=False):
     return candidate.get('deadline_kind') == 'none' and candidate.get('status') == 'pending'
 
 
-def dispose_response(response):
-    """Safely release a Playwright APIResponse handle without raising."""
-    if response is not None:
-        try:
-            response.dispose()
-        except Exception:
-            pass
-
 
 ENDPOINT_LABELS = {
     'list': '列表',
@@ -432,7 +424,7 @@ def _get(context, origin, endpoint, params):
             raise RuntimeError('作业读取未成功，请在原网页检查登录和访问权限')
         return _strip_privacy(payload.get('data'))
     finally:
-        dispose_response(response)
+        http_pool.dispose_response(response)
 
 
 def _collect_status_pages(context, origin, fid, course_id, status_filter, now):
@@ -580,7 +572,7 @@ def _office_form_schema(context, edit_url, *, origin=''):
         try:
             payload = resp.json() if resp.status == 200 else {}
         finally:
-            dispose_response(resp)
+            http_pool.dispose_response(resp)
         data = (payload or {}).get('data') or {}
         form_data = (data.get('formsUser') or {}).get('formData')
         layout_info = (data.get('forms') or {}).get('layoutInfo')
@@ -595,7 +587,7 @@ def _office_form_schema(context, edit_url, *, origin=''):
         try:
             payload = resp.json() if resp.status == 200 else {}
         finally:
-            dispose_response(resp)
+            http_pool.dispose_response(resp)
         forms = ((payload or {}).get('data') or {}).get('forms') or {}
         form_cfg = forms.get('formConfig')
         layout_info = forms.get('layoutInfo')

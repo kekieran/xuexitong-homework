@@ -83,6 +83,28 @@ def classify_risk_response(status: int, body_text: str = '', url: str = '') -> s
     return None
 
 
+def raise_for_risk(status: int, body_text: str, url: str, *, rate_limited_message: str) -> None:
+    """Raise the matching risk error for classify_risk_response(); return when there is none.
+
+    Callers word the rate-limit message differently (some include the status code),
+    so it is passed in; the challenge message is the same everywhere.
+    """
+    risk = classify_risk_response(status, body_text, url)
+    if risk == 'rate_limited':
+        raise RateLimitedError(rate_limited_message)
+    if risk == 'challenge':
+        raise ChallengeRequiredError('触发安全滑块或验证码校验，请打开验证窗口完成验证')
+
+
+def dispose_response(response):
+    """Safely release a Playwright APIResponse (or FastResponse) handle without raising."""
+    if response is not None:
+        try:
+            response.dispose()
+        except Exception:
+            pass
+
+
 def _shared_ssl_context() -> ssl.SSLContext:
     global _SHARED_SSL_CONTEXT
     if _SHARED_SSL_CONTEXT is None:

@@ -463,7 +463,7 @@ def probe(context, platform: str, *, timeout=PROBE_TIMEOUT_MS) -> bool:
                     pass
         raise SiteUnreachable(f'暂时无法连接{SITE_LABELS.get(platform, platform)}，请检查网络后重试') from None
     finally:
-        engine.lab.dispose_response(response)
+        http_pool.dispose_response(response)
 
 
 def _login_error(page):

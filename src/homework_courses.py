@@ -129,19 +129,12 @@ def _read_text(context, url: str, form: dict | None = None, *, referer: str = ''
             raise RuntimeError('LOGIN_REQUIRED:' + (urlsplit(url).hostname or ''))
         markup = response.text()
         final_url = response.url or url
-        risk = http_pool.classify_risk_response(response.status, markup, final_url)
-        if risk == 'rate_limited':
-            raise http_pool.RateLimitedError(f'请求过于频繁（HTTP {response.status}）')
-        if risk == 'challenge':
-            raise http_pool.ChallengeRequiredError('触发安全滑块或验证码校验，请打开验证窗口完成验证')
+        http_pool.raise_for_risk(response.status, markup, final_url,
+                                 rate_limited_message=f'请求过于频繁（HTTP {response.status}）')
         if response.status >= 400:
             raise RuntimeError(f'HTTP {response.status}')
     finally:
-        if response is not None:
-            try:
-                response.dispose()
-            except Exception:
-                pass
+        http_pool.dispose_response(response)
     if dom.is_login(markup, final_url):
         raise RuntimeError('LOGIN_REQUIRED:' + (urlsplit(url).hostname or ''))
     if not markup.strip():

@@ -9,7 +9,7 @@ import re
 import time
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
-from homework_lab import dispose_response as _dispose
+from homework_http import dispose_response as _dispose
 import homework_school as school
 
 

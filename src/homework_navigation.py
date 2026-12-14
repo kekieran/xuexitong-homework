@@ -6,6 +6,7 @@ import json
 import re
 from urllib.parse import urljoin, urlsplit, urlencode
 import homework_dom as dom
+import homework_http as http_pool
 import homework_shared as shared
 
 
@@ -660,7 +661,6 @@ def _clean_task_url(raw):
 
 
 def _safe_request_text(context, url, referer=''):
-    import homework_lab as lab
     resp = None
     headers = {'Referer': referer} if referer else {}
     try:
@@ -669,7 +669,7 @@ def _safe_request_text(context, url, referer=''):
             raise RuntimeError(f'服务器返回 HTTP {resp.status}')
         return resp.text(), resp.url
     finally:
-        lab.dispose_response(resp)
+        http_pool.dispose_response(resp)
 
 
 def _fetch_renwu_task(context, clean_url, record, card_title, card_text, asset=None):

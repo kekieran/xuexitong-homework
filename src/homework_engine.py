@@ -821,18 +821,18 @@ def request(context, url, **kwargs):
             response = context.request.get(url, timeout=15000, **kwargs)
             if response.status >= 400:
                 status = response.status
-                lab.dispose_response(response)
+                http_pool.dispose_response(response)
                 if status in (429, 503):
                     raise http_pool.RateLimitedError(f'请求过于频繁（HTTP {status}）')
                 raise RuntimeError(f'服务器返回 HTTP {status}')
             return response
         except (http_pool.RateLimitedError, http_pool.ChallengeRequiredError):
-            lab.dispose_response(response)
+            http_pool.dispose_response(response)
             if attempt:
                 raise
             time.sleep(0.5)
         except Exception as exc:
-            lab.dispose_response(response)
+            http_pool.dispose_response(response)
             msg = str(exc)
             m_st = re.search(r'服务器返回 HTTP (\d{3})', msg)
             if m_st:
@@ -850,12 +850,8 @@ def fetch_html(context, url):
     try:
         markup, final = response.text(), response.url
     finally:
-        lab.dispose_response(response)
-    risk = http_pool.classify_risk_response(200, markup, final)
-    if risk == 'rate_limited':
-        raise http_pool.RateLimitedError('请求过于频繁，请稍后再试')
-    if risk == 'challenge':
-        raise http_pool.ChallengeRequiredError('触发安全滑块或验证码校验，请打开验证窗口完成验证')
+        http_pool.dispose_response(response)
+    http_pool.raise_for_risk(200, markup, final, rate_limited_message='请求过于频繁，请稍后再试')
     if dom.is_login(markup, final):
         raise RuntimeError('LOGIN_REQUIRED:' + (urlsplit(url).hostname or ''))
     if not markup.strip():
@@ -1071,7 +1067,7 @@ def collect_notices(context, state, stats, *, _sink=None):
         except Exception:
             raise RuntimeError('通知读取失败，可能需要重新登录') from None
         finally:
-            lab.dispose_response(response)
+            http_pool.dispose_response(response)
         container = payload.get('notices') if isinstance(payload, dict) else None
         # The real API terminates pagination with {"status": true}, without a
         # notices object. Only accept that form after a nonempty cursor.
@@ -2008,7 +2004,7 @@ def asset_downloader(context):
         except Exception:
             pass
         finally:
-            lab.dispose_response(response)
+            http_pool.dispose_response(response)
         return url
     return download
 
@@ -2188,7 +2184,7 @@ def _cache_record_docs(context, attachments):
         except Exception:
             continue
         finally:
-            lab.dispose_response(resp)
+            http_pool.dispose_response(resp)
     return cached_list
 
 

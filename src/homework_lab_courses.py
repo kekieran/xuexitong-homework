@@ -14,7 +14,6 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import homework_docs as docs
 import homework_dom as dom
 import homework_http as http_pool
-from homework_lab import dispose_response
 import homework_school as school
 
 
@@ -91,7 +90,7 @@ def _read(context, url, form=None):
             raise RuntimeError(LOGIN_REQUIRED)
         return markup
     finally:
-        dispose_response(response)
+        http_pool.dispose_response(response)
 
 
 def _bootstrap(markup):
@@ -333,7 +332,7 @@ def _fetch_text_quiet(context, url: str) -> str:
     except Exception:
         return ''
     finally:
-        dispose_response(resp)
+        http_pool.dispose_response(resp)
     return ''
 
 
@@ -468,7 +467,7 @@ def match_course_materials(context, record: dict, *, docs_dir: Path | None = Non
             except Exception:
                 pass
             finally:
-                dispose_response(resp)
+                http_pool.dispose_response(resp)
 
     return {
         'primary_material': best_match,
