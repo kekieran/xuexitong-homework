@@ -280,6 +280,78 @@ def _has_any_draft_content(answers):
     return False
 
 
+def _file_payloads(files):
+    """Turn resolved {'path','name'} records into Playwright file payloads.
+
+    Playwright treats any dict passed to set_input_files as a FilePayload and
+    requires name/mimeType/buffer, so the raw records raised KeyError
+    'mimeType'.  Payloads also keep the user's original filename instead of
+    the internal storage id.
+    """
+    payloads = []
+    for item in files or []:
+        if not isinstance(item, dict) or not item.get('path'):
+            continue
+        path = Path(item['path'])
+        name = str(item.get('name') or path.name)
+        payloads.append({'name': name,
+                         'mimeType': mimetypes.guess_type(name)[0] or 'application/octet-stream',
+                         'buffer': path.read_bytes()})
+    return payloads
+
+
+_UE_FOR_ROOT_JS = """(root) => {
+    if (typeof UE === 'undefined' || !UE.instants) return null;
+    const hits = Object.values(UE.instants).filter(e => e && e.container && root.contains(e.container));
+    return hits.length === 1 ? hits[0] : null;
+}"""
+
+
+def _office_ueditor_set(page, elem, html_val, timeout=45):
+    """Fill an office-form richtext field backed by a lazily created UEditor.
+
+    The form only shows a ``<script type="text/plain">`` placeholder until the
+    field is clicked; UEditor is then loaded and built inside an iframe several
+    seconds later.  Returns None when the field is not UEditor-based, so the
+    caller can try plain contenteditable/textarea fallbacks.
+    """
+    if not elem.query_selector('.multieditor, .fsw_editor, .edui-editor'):
+        return None
+    ready_js = '(root) => { const e = (' + _UE_FOR_ROOT_JS + ')(root); return !!(e && e.isReady && e.body); }'
+    deadline = time.monotonic() + timeout
+    next_click = 0.0
+    while not elem.evaluate(ready_js):
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        # A click on the still-collapsed placeholder is ignored, so keep
+        # nudging until UEditor starts building (the toolbar appears).
+        if now >= next_click and not elem.query_selector('.edui-editor'):
+            target = elem.query_selector('.fsw_editor') or elem.query_selector('.multieditor')
+            if target is not None:
+                try:
+                    target.scroll_into_view_if_needed(timeout=3000)
+                    target.click(timeout=3000)
+                except Exception:
+                    pass
+            next_click = now + 4
+        page.wait_for_timeout(300)
+    return bool(elem.evaluate(
+        """(root, html) => {
+            const e = (""" + _UE_FOR_ROOT_JS + """)(root);
+            if (!e) return false;
+            e.setContent(html);
+            // Same notifications the platform's MultiEditor fires after it
+            // edits content, so the form wrapper syncs its saved value.
+            try { e.fireEvent('contentchange'); } catch (err) {}
+            try { e.fireEvent('saveScene'); } catch (err) {}
+            const want = new DOMParser().parseFromString(html, 'text/html').body.innerText.replace(/\\s+/g, '');
+            return want.length > 0 && e.getContentTxt().replace(/\\s+/g, '').includes(want);
+        }""",
+        html_val,
+    ))
+
+
 def _fill_type1_office_form(page, context, fresh, questions, answers, local_files, *, submit=False):
     """Open office.chaoxing.com edit/apply page via precast POST and fill all editable fields."""
     details = fresh.get('lab_report') or {}
@@ -351,7 +423,7 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
         label = str(meta.get('label') or '').strip()
         compt = str(meta.get('compt') or '').strip().lower()
         val = saved.get('value') if saved.get('signature') == q.get('signature') else None
-        files = local_files.get(qid) or []
+        files = _file_payloads(local_files.get(qid))
         has_text = bool(val is not None and (
             (isinstance(val, list) and any(str(x).strip() if not isinstance(x, list) else any(str(c).strip() for c in x) for x in val))
             or (not isinstance(val, list) and str(val).strip())
@@ -361,26 +433,38 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
             continue
 
         did = False
-        # Locate field container on office.chaoxing.com by field label text
+        field_id = str(meta.get('field_id') or '')
+        if field_id:
+            # The Vue form renders its fields after toolbar buttons already
+            # satisfy the generic page wait above; wait for this field itself.
+            try:
+                page.locator(f'li.fsw-ul-item[id="{field_id}"]').first.wait_for(state='attached', timeout=15000)
+            except Exception:
+                pass
+        # office.chaoxing.com renders each field as li.fsw-ul-item whose id is
+        # the schema field id; fall back to the field's own title label.
         container = page.evaluate_handle(
-            """(labelText) => {
-                const items = [...document.querySelectorAll('.form-item, .el-form-item, .field-item, [class*="formItem"], [class*="compt"]')];
+            """([fieldId, labelText]) => {
+                if (fieldId) {
+                    const byId = document.querySelector(`li.fsw-ul-item[id="${CSS.escape(fieldId)}"]`);
+                    if (byId) return byId;
+                }
+                if (!labelText) return null;
+                const items = [...document.querySelectorAll('li.fsw-ul-item, .form-item, .el-form-item, .field-item, [class*="formItem"]')];
                 for (const el of items) {
-                    const lbl = el.querySelector('.label, .field-title, .el-form-item__label, [class*="title"], [class*="label"]');
-                    const txt = (lbl ? lbl.innerText : el.innerText || '').trim();
-                    if (txt && (txt === labelText || txt.startsWith(labelText))) return el;
+                    const lbl = el.querySelector('.fsw-ul-title label, .label, .field-title, .el-form-item__label');
+                    const txt = (lbl ? lbl.innerText : '').trim();
+                    if (txt && txt === labelText) return el;
                 }
                 return null;
             }""",
-            label,
+            [field_id, label],
         )
         elem = container.as_element() if hasattr(container, 'as_element') else None
         try:
             if compt in ('fileupload', 'imageupload', 'imgupload') and files:
-                if elem is not None:
-                    file_inp = elem.query_selector('input[type="file"]')
-                else:
-                    file_inp = page.locator('input[type="file"]').last.element_handle()
+                # Never guess another field's picker on the page.
+                file_inp = elem.query_selector('input[type="file"]') if elem is not None else None
                 if file_inp is not None:
                     file_inp.set_input_files(files)
                     time.sleep(1.2)
@@ -389,7 +473,11 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
                 text_str = str(val or '')
                 if text_str and elem is not None:
                     html_val = ''.join(f'<p>{html_lib.escape(line)}</p>' for line in text_str.splitlines() or [''])
-                    did = bool(elem.evaluate(
+                    ueditor = _office_ueditor_set(page, elem, html_val)
+                    if ueditor is not None:
+                        did = ueditor
+                    else:
+                        did = bool(elem.evaluate(
                         """(root, [plainText, htmlStr]) => {
                             const ce = root.querySelector('[contenteditable="true"], .w-e-text, .ql-editor');
                             if (ce) {
