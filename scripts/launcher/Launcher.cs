@@ -27,12 +27,19 @@ static class Launcher
     static extern bool SetProcessDPIAware();
 
     [STAThread]
-    static int Main()
+    static int Main(string[] args)
     {
         try { SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();
+        if (args.Length > 0 && args[0] == Cleanup.WorkerFlag)
+            return Cleanup.RunWorker(args);
         string exe = Application.ExecutablePath;
         string root = Path.GetDirectoryName(exe);
+        if (Cleanup.IsIncomplete(Cleanup.Normalize(root)))
+        {
+            AskCleanup(Cleanup.Normalize(root));
+            return 1;
+        }
         string script = Path.Combine(root, "scripts", "portable.ps1");
         if (!File.Exists(script))
         {
@@ -145,6 +152,18 @@ static class Launcher
         string tail = output.Length > 1200 ? "…" + output.Substring(output.Length - 1200) : output;
         return "启动失败。\n\n" + (tail.Length > 0 ? tail : "没有收到错误信息。") +
                "\n\n可以双击文件夹里的「启动学习通作业助手.cmd」查看完整信息。";
+    }
+
+    // 文件夹运行过但程序文件不全：多半是之前删除文件夹时有文件正被占用，只删掉了一部分。
+    static void AskCleanup(string root)
+    {
+        string question =
+            "「" + AppName + "」所在的文件夹不完整，可能是之前删除时有文件正被占用，没有删干净。\n\n" +
+            "要现在把它删干净吗？会关闭助手和它打开的浏览器窗口，并删除下面这整个文件夹和里面的所有文件（包括账号和作业记录）。\n\n" +
+            "如果这是刚下载的助手，请选「否」，然后把压缩包完整解压后再打开。\n\n文件夹：" + root;
+        if (MessageBox.Show(question, AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                            MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            Cleanup.StartWorker(root);
     }
 
     static void Fail(string message)

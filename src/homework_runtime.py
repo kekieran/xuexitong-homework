@@ -1,6 +1,7 @@
 """Project-relative paths plus the browser used for controlled platform work."""
 from pathlib import Path
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -352,6 +353,36 @@ def cdp_endpoint_alive(endpoint, *, timeout=0.35):
             return response.status == 200
     except Exception:
         return False
+
+
+def close_project_processes():
+    """Stop this copy's browsers and other processes running from APP_DIR.
+
+    Used when the folder is being deleted: Windows cannot delete files that a
+    running process holds, so the browser profile in data/ and the .venv would be
+    left behind. Only processes started from this folder, or browsers whose
+    command line names it (--user-data-dir inside data/), are stopped; the
+    user's own browser windows never carry this path.
+    """
+    if os.name != 'nt':
+        return
+    prefix = str(APP_DIR.resolve()) + os.sep
+    keep = {os.getpid(), os.getppid()}  # the venv's pythonw.exe launcher is our parent
+    names = ','.join("'" + name + "'" for name in sorted(CHROMIUM_EXECUTABLES))
+    script = f"""
+$prefix = '{prefix.replace("'", "''")}'
+$keep = @({','.join(str(pid) for pid in keep)})
+$names = @({names})
+Get-CimInstance Win32_Process | Where-Object {{
+    $keep -notcontains $_.ProcessId -and (
+        ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -or
+        ($_.CommandLine -and $names -contains $_.Name -and $_.CommandLine.IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0))
+}} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+"""
+    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=30)
 
 
 def _allow_foreground_window():

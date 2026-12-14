@@ -1044,6 +1044,40 @@ def maintenance_loop():
             pass
         MAINTENANCE.wait(30)
 
+# Files that are never held open while the assistant runs: when the user deletes
+# the folder they vanish first, while the .venv and the browser profiles in data/
+# stay locked by the running processes.
+FOLDER_SENTINELS = (APP_DIR / "src" / "homework_app.py", APP_DIR / "scripts" / "portable.ps1")
+
+
+def folder_watch_loop(server):
+    """Exit, closing this copy's browsers, once the folder is being deleted.
+
+    Otherwise a half-deleted folder keeps a hidden assistant (and its reminders)
+    running, and the files it holds can never be deleted.
+    """
+    misses = 0
+    while not STOP.wait(3):
+        if all(path.exists() for path in FOLDER_SENTINELS):
+            misses = 0
+            continue
+        misses += 1
+        if misses < 2:  # one more look, in case a file is just being replaced
+            continue
+        STOP.set()
+        REMINDER_WAKE.set()
+        try:
+            backend.runtime.close_project_processes()
+        except Exception:
+            pass
+        # Some threads may hold files open; do not let them keep the process alive.
+        timer = threading.Timer(10, os._exit, (0,))
+        timer.daemon = True
+        timer.start()
+        server.shutdown()
+        return
+
+
 def acquire_instance_lock():
     if os.name != "nt":
         return 1
@@ -1091,6 +1125,7 @@ def main():
     threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=auth_watch_loop, daemon=True).start()
     threading.Thread(target=maintenance_loop, daemon=True).start()
+    threading.Thread(target=folder_watch_loop, args=(server,), daemon=True).start()
     if not args.background and not args.no_browser:
         threading.Thread(target=backend.ensure_chrome, kwargs={"url": url, "app": True}, daemon=True).start()
     try:
