@@ -100,6 +100,17 @@ def _extract_getallwork_li_rows(root, base_url):
     return items
 
 
+def _apply_row_times(record, row_text):
+    """Copy start/deadline found in a course list row onto the record."""
+    import homework_engine as engine
+    start, deadline = engine.time_fields(row_text, record.get('start'))
+    if start:
+        record['start'] = start
+    if deadline:
+        record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
+        record.pop('metadata_needs_check', None)
+
+
 def _match_getallwork_li_row(record, markup, url, fetch_html, context):
     """Fallback matcher on /getAllWork for expired or submitted rows without inspectTask."""
     expected = identities(record)
@@ -152,12 +163,7 @@ def _match_getallwork_li_row(record, markup, url, fetch_html, context):
     import homework_engine as engine
     row_text = matched['text']
     row_status = dom.explicit_status(row_text)
-    start, deadline = engine.time_fields(row_text, record.get('start'))
-    if start:
-        record['start'] = start
-    if deadline:
-        record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
-        record.pop('metadata_needs_check', None)
+    _apply_row_times(record, row_text)
     record['metadata_checked_at'] = engine.now_iso()
     if matched['title'] and not record.get('title'):
         record['title'] = matched['title']
@@ -245,12 +251,7 @@ def _school_entry(context, record, markup, url, fetch_html):
             engine.update_metadata(record, _serialize(row), metadata_url)
             record['deadline_source'] = 'list-row'
         elif row_status == 'submitted':
-            start, deadline = engine.time_fields(row_text, record.get('start'))
-            if start:
-                record['start'] = start
-            if deadline:
-                record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
-                record.pop('metadata_needs_check', None)
+            _apply_row_times(record, row_text)
             record['metadata_checked_at'] = engine.now_iso()
         if row_status == 'submitted':
             record['status'] = 'submitted'
@@ -259,12 +260,7 @@ def _school_entry(context, record, markup, url, fetch_html):
                 record['work_url'] = view_url
             return ('_SUBMITTED_', view_url or metadata_url or url, _serialize(row))
         if row_status == 'not_started':
-            start, deadline = engine.time_fields(row_text, record.get('start'))
-            if start:
-                record['start'] = start
-            if deadline:
-                record.update(deadline=deadline, deadline_kind='known', deadline_source='list-row')
-                record.pop('metadata_needs_check', None)
+            _apply_row_times(record, row_text)
             record['status'] = 'not_started'
             record['lifecycle_status'] = 'not_started'
             record['availability'] = 'not_started'

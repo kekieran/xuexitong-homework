@@ -544,9 +544,9 @@ def is_current_semester_course(
     return False
 
 
-def _record_latest_datetime(record: dict) -> datetime | None:
+def _latest_record_datetime(record: dict, fields) -> datetime | None:
     latest = None
-    for field in ('deadline', 'start', 'notice_sent', 'last_seen'):
+    for field in fields:
         raw = record.get(field)
         if not raw:
             continue
@@ -559,6 +559,10 @@ def _record_latest_datetime(record: dict) -> datetime | None:
         if dt and (latest is None or dt > latest):
             latest = dt
     return latest
+
+
+def _record_latest_datetime(record: dict) -> datetime | None:
+    return _latest_record_datetime(record, ('deadline', 'start', 'notice_sent', 'last_seen'))
 
 
 def _record_course_pair(record: dict) -> tuple[str, str]:
@@ -582,20 +586,7 @@ def _started_before_term(course: dict, term_start: datetime) -> bool:
 
 def _record_published_datetime(record: dict) -> datetime | None:
     """Latest date the platform itself gave this assignment (not when we last synced it)."""
-    latest = None
-    for field in ('deadline', 'start', 'notice_sent', 'published_at'):
-        raw = record.get(field)
-        if not raw:
-            continue
-        try:
-            dt = datetime.fromisoformat(str(raw))
-            if dt.tzinfo:
-                dt = dt.astimezone().replace(tzinfo=None)
-        except ValueError:
-            dt = _parse_date(raw)
-        if dt and (latest is None or dt > latest):
-            latest = dt
-    return latest
+    return _latest_record_datetime(record, ('deadline', 'start', 'notice_sent', 'published_at'))
 
 
 def archive_past_semester_records(

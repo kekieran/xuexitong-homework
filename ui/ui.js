@@ -2944,6 +2944,27 @@ function removeRepeatedQuestionNumber(body, number) {
     break;
   }
 }
+/* Shows the previous answer when a question changed after it was answered.
+   Returns the repaint function; call it after every edit. */
+const STALE_ANSWER_TEXT = {pending: '题目内容已变化', old: '题目变化前的旧答案', pendingHint: '旧答案不会自动填入，请重新作答。'};
+const STALE_DRAFT_TEXT = {pending: '内容结构已变化', old: '变化前的旧草稿', pendingHint: '旧草稿不会自动填入，请重新确认。'};
+function staleNotice(parent, q, draft, text) {
+  const staleBox = el('div');
+  parent.append(staleBox);
+  const paint = () => {
+    staleBox.replaceChildren();
+    const a = draft.answers[q.id];
+    const old = changedAnswer(q, a) ? {value: a.value, pending: true} : a?.stale ? {value: a.stale.value} : null;
+    if (!old) return;
+    const box = el('div', 'stale'), title = el('div', 'stale-title');
+    title.append(icon('alert'), el('span', '', old.pending ? text.pending : text.old));
+    box.append(title, el('div', 'stale-value', showValue(old.value) || '（空）'));
+    box.append(el('p', '', old.pending ? text.pendingHint : '仅供参考，不会自动填入。'));
+    staleBox.append(box);
+  };
+  paint();
+  return paint;
+}
 function questionCard(q, index, draft, key) {
   const art = el('article', 'question');
   art.id = 'q-' + q.id;
@@ -2957,22 +2978,7 @@ function questionCard(q, index, draft, key) {
   if (!q.html && !q.text) body.append(el('span', '', '（这道题的题干暂未读取）'));
   art.append(body);
 
-  const staleBox = el('div');
-  art.append(staleBox);
-  const paintStale = () => {
-    staleBox.replaceChildren();
-    const a = draft.answers[q.id];
-    const old = changedAnswer(q, a) ? {value: a.value, pending: true} : a?.stale ? {value: a.stale.value} : null;
-    if (!old) return;
-    const box = el('div', 'stale'), title = el('div', 'stale-title');
-    title.append(icon('alert'), el('span', '', old.pending ? '题目内容已变化' : '题目变化前的旧答案'));
-    box.append(title, el('div', 'stale-value', showValue(old.value) || '（空）'));
-    box.append(el('p', '', old.pending
-      ? '旧答案不会自动填入，请重新作答。'
-      : '仅供参考，不会自动填入。'));
-    staleBox.append(box);
-  };
-  paintStale();
+  const paintStale = staleNotice(art, q, draft, STALE_ANSWER_TEXT);
   const saved = draft.answers[q.id];
   const cur = saved && saved.signature === q.signature ? saved.value : null;
   const update = value => {
@@ -3220,20 +3226,7 @@ function renderLabFormSheet(r, draft) {
       art.append(head);
       if (node.tip) art.append(el('p', 'lab-q-tip', node.tip));
 
-      const staleBox = el('div');
-      art.append(staleBox);
-      const paintStale = () => {
-        staleBox.replaceChildren();
-        const a = draft.answers[q.id];
-        const old = changedAnswer(q, a) ? {value: a.value, pending: true} : a?.stale ? {value: a.stale.value} : null;
-        if (!old) return;
-        const box = el('div', 'stale'), title = el('div', 'stale-title');
-        title.append(icon('alert'), el('span', '', old.pending ? '内容结构已变化' : '变化前的旧草稿'));
-        box.append(title, el('div', 'stale-value', showValue(old.value) || '（空）'));
-        box.append(el('p', '', old.pending ? '旧草稿不会自动填入，请重新确认。' : '仅供参考，不会自动填入。'));
-        staleBox.append(box);
-      };
-      paintStale();
+      const paintStale = staleNotice(art, q, draft, STALE_DRAFT_TEXT);
 
       const saved = draft.answers[q.id];
       const cur = saved && saved.signature === q.signature ? saved.value : null;
@@ -3849,19 +3842,11 @@ function openAccountManager() {
     return;
   }
   loginPhase = 'form';
-  if (accounts.length > 0) {
-    loginView = 'list';
-    loginAddMode = false;
-    loginTarget = null;
-    loginFromList = true;
-    loginAliasDraft = '';
-  } else {
-    loginView = 'form';
-    loginAddMode = false;
-    loginTarget = null;
-    loginFromList = false;
-    loginAliasDraft = '';
-  }
+  loginView = accounts.length > 0 ? 'list' : 'form';
+  loginFromList = accounts.length > 0;
+  loginAddMode = false;
+  loginTarget = null;
+  loginAliasDraft = '';
   renderLogin({rebuildForm: true});
   openSheet($('#login-dialog'));
   if (loginView === 'form') {

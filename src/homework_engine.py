@@ -1456,12 +1456,7 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
             if _sink is not None:
                 _sink.append(('lab_err', (target, reason)))
             else:
-                for record in state['assignments'].values():
-                    info = record.get('lab_report') or {}
-                    if (record.get('source_kind') == lab.SOURCE_KIND and record_group(record) != 'history'
-                            and info.get('fid') == target['fid']
-                            and str(info.get('course_id') or '0') == str(target.get('course_id') or '0')):
-                        record['content_error'] = reason
+                _mark_lab_error(state['assignments'], target, reason)
 
     for target, reason in pre_errors:
         reason = '该课程的平台需要重新登录' if 'LOGIN_REQUIRED' in reason else reason
@@ -1471,12 +1466,30 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
         if _sink is not None:
             _sink.append(('lab_err', (target, reason)))
         else:
-            for record in state['assignments'].values():
-                info = record.get('lab_report') or {}
-                if (record.get('source_kind') == lab.SOURCE_KIND and record_group(record) != 'history'
-                        and info.get('fid') == target['fid']
-                        and str(info.get('course_id') or '0') == str(target.get('course_id') or '0')):
-                    record['content_error'] = reason
+            _mark_lab_error(state['assignments'], target, reason)
+
+
+def _mark_lab_error(assignments, target, reason):
+    """Attach a lab-report read failure to that course's unfinished lab records."""
+    for record in assignments.values():
+        info = record.get('lab_report') or {}
+        if (record.get('source_kind') == lab.SOURCE_KIND and record_group(record) != 'history'
+                and info.get('fid') == target['fid']
+                and str(info.get('course_id') or '0') == str(target.get('course_id') or '0')):
+            record['content_error'] = reason
+
+
+def _active_school_course_links(records):
+    """Yield (host, course_id, clazz_id, course_name) for school-hosted links of non-history records."""
+    for r in records.values():
+        if record_group(r) == 'history':
+            continue
+        for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
+            raw = r.get(name) or ''
+            host = urlsplit(raw).hostname
+            course, clazz = dom.course_class_pair(raw)
+            if (host == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(host)) and course and clazz:
+                yield host, course, clazz, r.get('course', '')
 
 
 def _known_targets_for_only(records_view, only):
@@ -1554,15 +1567,8 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
                 continue
             targets[(host, cid, clazz)] = item.get('course_name') or ''
         # Preserve any active/protected school or chaoxing course not yet in catalog.
-        for r in records_view.values():
-            if record_group(r) == 'history':
-                continue
-            for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
-                raw = r.get(name) or ''
-                u = urlsplit(raw)
-                course, clazz = dom.course_class_pair(raw)
-                if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
-                    targets.setdefault((u.hostname, course, clazz), r.get('course', ''))
+        for host, course, clazz, name in _active_school_course_links(records_view):
+            targets.setdefault((host, course, clazz), name)
         if not targets and not catalog_courses:
             raise RuntimeError('课程列表结构无法识别，请检查登录状态')
     else:
@@ -1582,15 +1588,8 @@ def collect_course_rows(context, state, stats, only=None, *, _snapshot=None, _si
             cid, clazz = course.attrs.get('courseid'), course.attrs.get('clazzid')
             if cid and clazz:
                 targets[('mooc1.chaoxing.com', cid, clazz)] = dom.clean_text(course.first('dt') or course)
-        for r in records_view.values():
-            if record_group(r) == 'history':
-                continue
-            for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
-                raw = r.get(name) or ''
-                u = urlsplit(raw)
-                course, clazz = dom.course_class_pair(raw)
-                if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
-                    targets[(u.hostname, course, clazz)] = r.get('course', '')
+        for host, course, clazz, name in _active_school_course_links(records_view):
+            targets[(host, course, clazz)] = name
 
     lookback_cutoff = now - timedelta(days=ACTIVE_LOOKBACK_DAYS)
     course_meta = state.setdefault('course_meta', {})
@@ -2841,16 +2840,7 @@ def check_submission(key, on_auth=None, wait=True):
         record = state['assignments'].get(resolved_key) or state['assignments'].get(canonical) or {}
         state['last_check'] = now_iso()
         state['last_success'] = now_iso()
-        save_state(state)
-        try:
-            import homework_accounts as accounts
-            if accounts.is_isolated():
-                accounts.sync_active_metadata()
-        except Exception:
-            pass
-        latest = LATEST_FILE.with_name(LATEST_FILE.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
-        latest.write_text(render_summary(active_pending(state)) + '\n', encoding='utf-8')
-        latest.replace(LATEST_FILE)
+        _save_after_sync(state)
         group = record_group(record) if record else ''
         submitted = bool(record and (record.get('status') == 'submitted' or group == 'history'))
         return {
@@ -2887,27 +2877,13 @@ def _replay_collectors(state, notice_items, course_items, lab_sink):
             state.setdefault('lab_meta', {})[meta_key] = {'submitted_checked_at': stamp}
         elif kind == 'lab_err':
             target, reason = payload
-            for record in state['assignments'].values():
-                info = record.get('lab_report') or {}
-                if (record.get('source_kind') == lab.SOURCE_KIND and record_group(record) != 'history'
-                        and info.get('fid') == target['fid']
-                        and str(info.get('course_id') or '0') == str(target.get('course_id') or '0')):
-                    record['content_error'] = reason
+            _mark_lab_error(state['assignments'], target, reason)
 
 
 def _collect_top_level_parallel(context, state, stats):
     state_snapshot = copy.deepcopy(state['assignments'])
     before_school_origin = school.school_origin('')
-    known_school_pairs = set()
-    for r in state_snapshot.values():
-        if record_group(r) == 'history':
-            continue
-        for name in ('entry_url', 'work_url', 'list_url', 'answer_url'):
-            raw = r.get(name) or ''
-            u = urlsplit(raw)
-            course, clazz = dom.course_class_pair(raw)
-            if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
-                known_school_pairs.add((course, clazz))
+    known_school_pairs = {(course, clazz) for _host, course, clazz, _name in _active_school_course_links(state_snapshot)}
 
     notice_state = {
         'notice_seen': list(state.get('notice_seen') or []),
@@ -3392,6 +3368,15 @@ def _check_once(headless=True, force_key=None, on_auth=None):
     state = load_state()
     stats = {'notice_pages': 0, 'course_lists': 0, 'details': 0, 'cache_hits': 0, 'warnings': []}
     connected = False
+    def _verify_auth(context, stats):
+        import homework_auth
+        auth = homework_auth.status(restore=True, context=context, progress=PROGRESS, on_state=on_auth)
+        if not any(auth['sites'].values()):
+            raise RuntimeError('请先登录作业通')
+        if not auth['logged_in']:
+            stats['warnings'].append('部分站点尚未登录')
+        return dict(auth.get('sites') or {})
+
     try:
         with ExitStack() as stack:
             context = _open_fast_or_browser_context(headless)
@@ -3402,13 +3387,7 @@ def _check_once(headless=True, force_key=None, on_auth=None):
             verified_sites = {'chaoxing': True, 'school': True}
             fast_optimistic = bool(headless and getattr(context, 'is_fast_http_context', False) is True)
             if headless and not fast_optimistic:
-                import homework_auth
-                auth = homework_auth.status(restore=True, context=context, progress=PROGRESS, on_state=on_auth)
-                verified_sites = dict(auth.get('sites') or {})
-                if not any(auth['sites'].values()):
-                    raise RuntimeError('请先登录作业通')
-                if not auth['logged_in']:
-                    stats['warnings'].append('部分站点尚未登录')
+                verified_sites = _verify_auth(context, stats)
             if not force_key:
                 log('正在同步通知与课程作业状态…')
                 unpatched_collectors = (
@@ -3438,12 +3417,7 @@ def _check_once(headless=True, force_key=None, on_auth=None):
                         stats['warnings'] = [w for w in stats['warnings'] if not _is_auth_warning_or_error(w)]
                         if isinstance(state.get('course_catalog'), dict):
                             state['course_catalog'].pop('fetched_at', None)
-                        auth = homework_auth.status(restore=True, context=context, progress=PROGRESS, on_state=on_auth)
-                        verified_sites = dict(auth.get('sites') or {})
-                        if not any(auth['sites'].values()):
-                            raise RuntimeError('请先登录作业通')
-                        if not auth['logged_in']:
-                            stats['warnings'].append('部分站点尚未登录')
+                        verified_sites = _verify_auth(context, stats)
                         connected = _run_top_level() or connected
                     else:
                         homework_auth.status(restore=False, context=context, progress=PROGRESS, on_state=on_auth, skip_probe=True)
@@ -3463,16 +3437,10 @@ def _check_once(headless=True, force_key=None, on_auth=None):
                     or _is_auth_warning_or_error(target_rec.get('content_error'))
                 )
                 if need_auth_retry:
-                    import homework_auth
                     stats['warnings'] = [w for w in stats['warnings'] if not _is_auth_warning_or_error(w)]
                     if isinstance(target_rec, dict) and _is_auth_warning_or_error(target_rec.get('content_error')):
                         target_rec.pop('content_error', None)
-                    auth = homework_auth.status(restore=True, context=context, progress=PROGRESS, on_state=on_auth)
-                    verified_sites = dict(auth.get('sites') or {})
-                    if not any(auth['sites'].values()):
-                        raise RuntimeError('请先登录作业通')
-                    if not auth['logged_in']:
-                        stats['warnings'].append('部分站点尚未登录')
+                    verified_sites = _verify_auth(context, stats)
                     _run_single_refresh_pass(context, state, stats, force_key, verified_sites)
     except Exception as exc:
         stats['warnings'].append(safe_error(exc))
@@ -3481,6 +3449,12 @@ def _check_once(headless=True, force_key=None, on_auth=None):
         state['last_success'] = now_iso()
     stats['field_completeness'] = summarize_field_completeness(state.get('assignments'))
     state['last_stats'] = stats
+    _save_after_sync(state)
+    log(f'同步完成：通知 {stats["notice_pages"]} 页，课程 {stats["course_lists"]} 门，详情 {stats["details"]} 次，复用 {stats["cache_hits"]} 项。')
+    return 0 if connected else 2
+
+def _save_after_sync(state):
+    """Persist state, refresh the account list entry and the plain-text summary."""
     save_state(state)
     try:
         import homework_accounts as accounts
@@ -3491,8 +3465,7 @@ def _check_once(headless=True, force_key=None, on_auth=None):
     latest = LATEST_FILE.with_name(LATEST_FILE.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
     latest.write_text(render_summary(active_pending(state)) + '\n', encoding='utf-8')
     latest.replace(LATEST_FILE)
-    log(f'同步完成：通知 {stats["notice_pages"]} 页，课程 {stats["course_lists"]} 门，详情 {stats["details"]} 次，复用 {stats["cache_hits"]} 项。')
-    return 0 if connected else 2
+
 
 def render_summary(items):
     return '\n'.join(f'{a.get("course")}｜{a.get("title")}｜{a.get("deadline") or "平台未设截止时间"}' for a in items) or '当前没有已确认仍可作答的待办作业。'

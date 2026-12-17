@@ -461,6 +461,22 @@ def _drop_empty_dir(acct_dir: Path, root_dir: Path) -> None:
         pass
 
 
+def _new_account_meta(account_id, dir_name, username, alias):
+    return {
+        'id': account_id,
+        'dir_name': dir_name,
+        'username': username,
+        'uid': '',
+        'alias': alias,
+        'label': alias or username,
+        'school_name': '',
+        'fid': '',
+        'mode': 'unknown',
+        'last_sync_at': '',
+        'updated_at': shared.iso_timestamp(),
+    }
+
+
 def prepare_login(username: str | None = None, *, alias: str | None = None, base_dir: Path | str | None = None) -> dict:
     """Select or create an isolated profile before logging in as `username`."""
     with _LOCK:
@@ -502,19 +518,7 @@ def prepare_login(username: str | None = None, *, alias: str | None = None, base
                 except OSError:
                     dir_name = cur_meta['dir_name']
                 registry['accounts'].pop('default', None)
-                registry['accounts'][target_id] = {
-                    'id': target_id,
-                    'dir_name': dir_name,
-                    'username': norm_u,
-                    'uid': '',
-                    'alias': norm_alias,
-                    'label': norm_alias or norm_u,
-                    'school_name': '',
-                    'fid': '',
-                    'mode': 'unknown',
-                    'last_sync_at': '',
-                    'updated_at': shared.iso_timestamp(),
-                }
+                registry['accounts'][target_id] = _new_account_meta(target_id, dir_name, norm_u, norm_alias)
                 registry['active_id'] = target_id
                 _write_registry(registry, root_dir)
                 apply_active_paths(target_id, base_dir=root_dir, close_old_browser=True)
@@ -522,19 +526,7 @@ def prepare_login(username: str | None = None, *, alias: str | None = None, base
 
         target_dir = _validated_account_dir(target_id, root_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
-        registry['accounts'][target_id] = {
-            'id': target_id,
-            'dir_name': target_id,
-            'username': norm_u,
-            'uid': '',
-            'alias': norm_alias,
-            'label': norm_alias or norm_u,
-            'school_name': '',
-            'fid': '',
-            'mode': 'unknown',
-            'last_sync_at': '',
-            'updated_at': shared.iso_timestamp(),
-        }
+        registry['accounts'][target_id] = _new_account_meta(target_id, target_id, norm_u, norm_alias)
         registry['active_id'] = target_id
         _write_registry(registry, root_dir)
         apply_active_paths(target_id, base_dir=root_dir, close_old_browser=True)

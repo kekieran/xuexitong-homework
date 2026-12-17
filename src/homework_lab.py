@@ -1039,6 +1039,23 @@ _TEMPLATE_PATH_PAIRS = (
 )
 
 
+def _apply_form_prefill(defaults, details, candidate, record, warnings, *, has_schema=False):
+    """Copy form fields and prefilled instructions from the 'instructions' response."""
+    form_fields = _extract_form_fields(defaults)
+    if form_fields:
+        details['form_fields'] = form_fields
+        candidate['form_fields'] = form_fields
+    instructions = _form_prefill_instructions(defaults)
+    if instructions is not None:
+        details['instructions_source'] = 'form_prefill'
+        details['instructions_read_at'] = details['read_at']
+        candidate.update(instructions)
+        if not instructions['instructions_text'] and not has_schema:
+            warnings.append('表单预填说明为空，具体作业要求请在原网页或课程资料中核对')
+    elif record.get('instructions_text') or record.get('instructions_html'):
+        warnings.append('表单预填说明尚未返回，已保留上次读取的说明，请在原网页核对')
+
+
 def _extract_form_fields(data):
     """Extract full field schema from getDefaultFormData for type=1 online forms."""
     if not isinstance(data, list):
@@ -1413,19 +1430,7 @@ def read_report(context, record):
         schema_items = office_items if office_items else raw_fields_cfg
         if defaults is not None:
             try:
-                form_fields = _extract_form_fields(defaults)
-                if form_fields:
-                    details['form_fields'] = form_fields
-                    candidate['form_fields'] = form_fields
-                instructions = _form_prefill_instructions(defaults)
-                if instructions is not None:
-                    details['instructions_source'] = 'form_prefill'
-                    details['instructions_read_at'] = details['read_at']
-                    candidate.update(instructions)
-                    if not instructions['instructions_text'] and not schema_items:
-                        warnings.append('表单预填说明为空，具体作业要求请在原网页或课程资料中核对')
-                elif record.get('instructions_text') or record.get('instructions_html'):
-                    warnings.append('表单预填说明尚未返回，已保留上次读取的说明，请在原网页核对')
+                _apply_form_prefill(defaults, details, candidate, record, warnings, has_schema=bool(schema_items))
             except (RuntimeError, ValueError):
                 warnings.append('表单预填说明尚未更新，已保留上次读取的说明，请在原网页核对')
         if schema_items:
@@ -1451,19 +1456,7 @@ def read_report(context, record):
         try:
             defaults = f_instr.result() if f_instr is not None else _get(context, target['origin'], 'instructions', {
                 'reportId': target['report_id'], 'deptId': target['fid'], 'isTemplateAnswer': 'false'})
-            form_fields = _extract_form_fields(defaults)
-            if form_fields:
-                details['form_fields'] = form_fields
-                candidate['form_fields'] = form_fields
-            instructions = _form_prefill_instructions(defaults)
-            if instructions is not None:
-                details['instructions_source'] = 'form_prefill'
-                details['instructions_read_at'] = details['read_at']
-                candidate.update(instructions)
-                if not instructions['instructions_text']:
-                    warnings.append('表单预填说明为空，具体作业要求请在原网页或课程资料中核对')
-            elif record.get('instructions_text') or record.get('instructions_html'):
-                warnings.append('表单预填说明尚未返回，已保留上次读取的说明，请在原网页核对')
+            _apply_form_prefill(defaults, details, candidate, record, warnings)
         except (RuntimeError, ValueError):
             warnings.append('表单预填说明尚未更新，已保留上次读取的说明，请在原网页核对')
     if not candidate.get('instructions_text'):

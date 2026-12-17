@@ -815,6 +815,17 @@ def fill_assignment(key):
         return _fill_assignment(key)
 
 
+def _with_local_files(b, answers):
+    """Copy of the drafts with local attachment paths added for this fill only."""
+    fill_answers = {}
+    for qid, saved in answers.items():
+        if isinstance(saved, dict) and saved.get('files'):
+            saved = dict(saved)
+            saved['_local_files'] = _local_attachment_files(b, saved.get('files'))
+        fill_answers[qid] = saved
+    return fill_answers
+
+
 def _local_attachment_files(b, files):
     """Resolve saved attachment records to files inside this project's data dir."""
     roots = [(Path(b.DATA_DIR) / 'answer_attachments').resolve()]
@@ -1073,12 +1084,7 @@ def _fill_exam_assignment(b, record, answers):
                 return {'filled': [], 'skipped': [], 'message': '已定位考试答卷页，但暂未识别到题目输入框。'}
             answers = _rebind_exam_answers(questions, record.get('questions'), answers)
             _wait_for_answer_editors(ans_page, questions, answers)
-            fill_answers = {}
-            for qid, saved in answers.items():
-                if isinstance(saved, dict) and saved.get('files'):
-                    saved = dict(saved)
-                    saved['_local_files'] = _local_attachment_files(b, saved.get('files'))
-                fill_answers[qid] = saved
+            fill_answers = _with_local_files(b, answers)
             result = fill_page(ans_page, questions, fill_answers)
             result['message'] = f"已填入 {len(result['filled'])} 题，跳过 {len(result['skipped'])} 题。请在网页核对后自行提交。"
             return result
@@ -1238,12 +1244,7 @@ def _fill_assignment(key):
                 # Keep the persisted draft format unchanged.  The extra local file
                 # paths only live for this fill operation and are never returned to
                 # the UI or written back to disk.
-                fill_answers = {}
-                for qid, saved in answers.items():
-                    if isinstance(saved, dict) and saved.get('files'):
-                        saved = dict(saved)
-                        saved['_local_files'] = _local_attachment_files(b, saved.get('files'))
-                    fill_answers[qid] = saved
+                fill_answers = _with_local_files(b, answers)
                 progress('正在填入答案…')
                 result = fill_page(page, questions, fill_answers, progress=progress)
                 result['message'] = f"已填入 {len(result['filled'])} 题，跳过 {len(result['skipped'])} 题。"
