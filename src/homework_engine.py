@@ -790,7 +790,7 @@ def open_context(playwright, headless=True):
     CONNECTED_BROWSER = None
     return playwright.chromium.launch_persistent_context(str(PROFILE_DIR), headless=headless,
         executable_path=str(runtime.find_browser()), viewport={'width': 1440, 'height': 960},
-        args=['--no-proxy-server', '--profile-directory=Default'])
+        args=['--no-proxy-server', '--profile-directory=Default', *runtime.PROFILE_CACHE_ARGS])
 
 def close_context(context):
     global CONNECTED_BROWSER

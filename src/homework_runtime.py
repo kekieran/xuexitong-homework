@@ -140,6 +140,25 @@ def find_chrome():
     return find_browser()
 
 
+# Keep the persistent profiles small. Without these switches Chromium-based
+# browsers fill the profile with optional components, on-device AI models,
+# GPU shader caches and an unbounded HTTP cache (hundreds of MB per profile).
+# Cookies, logins and site storage are not affected.
+PROFILE_CACHE_ARGS = (
+    '--disable-gpu-shader-disk-cache',
+    '--disk-cache-size=52428800',  # 50 MB HTTP cache
+)
+# Only for browsers this project launches itself. Playwright already passes
+# --disable-component-update/--disable-breakpad plus its own --disable-features
+# list, and a second --disable-features would replace (not extend) that list.
+PROFILE_SLIM_ARGS = PROFILE_CACHE_ARGS + (
+    '--disable-component-update',
+    '--disable-breakpad',
+    '--disable-features=OptimizationGuideModelDownloading,OptimizationHintsFetching,'
+    'OptimizationTargetPrediction,OptimizationHints',
+)
+
+
 def browser_args(url=None, app=False, port=9222):
     """Chromium arguments for the standalone UI shell or the account browser.
 
@@ -153,7 +172,7 @@ def browser_args(url=None, app=False, port=9222):
         args += ['--remote-debugging-address=127.0.0.1',
                  '--remote-debugging-port=' + str(port)]
     args += ['--no-proxy-server', '--user-data-dir=' + str(profile), '--profile-directory=Default',
-             '--no-first-run', '--no-default-browser-check']
+             '--no-first-run', '--no-default-browser-check', *PROFILE_SLIM_ARGS]
     if app:
         width, height = 1440, 980
         args += ['--app=' + url, f'--window-size={width},{height}']
