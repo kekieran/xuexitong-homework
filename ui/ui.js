@@ -638,6 +638,11 @@ function renderRich(node, html, text) {
   tmpl.content.querySelectorAll('*').forEach(n => {
     for (const attr of [...n.attributes]) if (/^on/i.test(attr.name) || attr.name === 'style') n.removeAttribute(attr.name);
   });
+  // The platform wraps whole stems in <i>/<em> and resets the italics with its
+  // own CSS, which is not kept. Unwrap italics around whole paragraphs only.
+  tmpl.content.querySelectorAll('i, em').forEach(n => {
+    if (n.querySelector('p, div, ul, ol, li, table, blockquote, pre, h3, h4')) n.replaceWith(...n.childNodes);
+  });
   tmpl.content.querySelectorAll('a').forEach(a => {
     const href = a.getAttribute('href') || '';
     if (!/^https?:\/\//i.test(href) || PLATFORM_PAGE.test(href)) { a.removeAttribute('href'); return; }

@@ -154,6 +154,20 @@ def record_identities(record):
 ALLOWED = set('p div span br strong b em i u sub sup ol ul li table thead tbody tr td th blockquote pre code h3 h4 img a audio video source math mi mn mo mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mtext semantics annotation'.split())
 DROP = {'script', 'style', 'input', 'textarea', 'button', 'iframe', 'object', 'embed', 'select'}
 
+# The platform wraps whole question stems in <i>/<em> and resets the italics
+# with its own CSS, which is dropped here. Italics around whole paragraphs are
+# never real emphasis, so such wrappers are unwrapped; inline italics stay.
+_ITALIC_WRAPPERS = {'i', 'em'}
+_BLOCK_CONTENT = {'p', 'div', 'ul', 'ol', 'li', 'table', 'blockquote', 'pre', 'h3', 'h4'}
+
+def _wraps_blocks(node):
+    return node.tag in _ITALIC_WRAPPERS and any(
+        isinstance(c, Node) and (c.tag in _BLOCK_CONTENT or (c.tag not in ALLOWED and _wraps_blocks_any(c)))
+        for c in node.children)
+
+def _wraps_blocks_any(node):
+    return any(isinstance(c, Node) and (c.tag in _BLOCK_CONTENT or _wraps_blocks_any(c)) for c in node.children)
+
 def safe_html(node, base_url='', asset=None):
     if isinstance(node, str):
         return html.escape(node)
@@ -165,7 +179,7 @@ def safe_html(node, base_url='', asset=None):
     if node.tag in DROP:
         return ''
     inside = ''.join(safe_html(c, base_url, asset) for c in node.children)
-    if node.tag not in ALLOWED:
+    if node.tag not in ALLOWED or _wraps_blocks(node):
         return inside
     attrs = ''
     if node.tag == 'img':
