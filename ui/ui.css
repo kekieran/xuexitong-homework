@@ -1788,7 +1788,18 @@ dialog::backdrop{background:rgba(31,30,29,.16);backdrop-filter:blur(4px) saturat
 .login-pane .form-field{margin-top:16px}
 .login-pane .form-hint{margin-top:18px;padding:0;border-radius:0;background:none;font-size:12px;color:var(--muted)}
 .login-pane .form-hint .icon{width:14px;height:14px}
-.login-pane .login-alt{margin-top:6px;margin-left:-8px;display:inline-flex}
+.login-pane .login-alt{margin-top:8px;margin-left:-8px;display:inline-flex;align-items:center;gap:2px;font-size:13px;color:var(--text-2)}
+.login-alt .login-alt-link{display:inline-flex;align-items:center;gap:4px;color:var(--clay);font-weight:500;text-decoration:underline;text-decoration-color:var(--clay-ring);text-underline-offset:3px}
+.login-alt .login-alt-link .icon{width:13px;height:13px}
+.login-alt:hover:not(:disabled) .login-alt-link{color:var(--clay-hover);text-decoration-color:currentColor}
+.login-alt:disabled .login-alt-link{color:var(--faint);text-decoration-color:var(--line-strong)}
+.login-suggest{display:flex;flex-direction:column;align-items:center;text-align:center;padding:8px 6px 0}
+.login-suggest-icon{display:grid;place-items:center;width:44px;height:44px;border-radius:50%;background:var(--clay-soft);color:var(--clay-deep)}
+.login-suggest-icon .icon{width:20px;height:20px}
+.login-suggest .sheet-title{margin:12px 0 6px}
+.login-suggest .sheet-text{max-width:340px;margin:0;line-height:1.6}
+.login-suggest-reason{margin:10px 0 0;font-size:12px;color:var(--faint);overflow-wrap:anywhere}
+.login-suggest-actions{justify-content:center;width:100%}
 .login-pane .sheet-actions{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 .login-pane .sheet-actions .btn:not(.login-submit){border-color:transparent;background:none;box-shadow:none}
 .login-pane .sheet-actions .btn:not(.login-submit):hover:not(:disabled){background:var(--hover)}

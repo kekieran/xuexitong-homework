@@ -62,6 +62,9 @@ const drafts = new Map(), dirty = new Map(), timers = new Map(), saving = new Ma
 const draftChanges = new Map();
 let loginPhase = 'form', loginError = '', loginAddMode = false, loginOptimistic = false;
 let loginView = 'form', loginTarget = null, loginFromList = false, loginAliasDraft = '';
+// 同一账号连续用密码登录失败的次数；成功或换账号时清零，达到 3 次改为推荐浏览器窗口登录。
+const LOGIN_FAILS_TO_SUGGEST = 3;
+let loginAttempt = {user: '', window: false}, loginFails = {user: '', n: 0};
 let fillPhase = 'check', fillResult = null;
 let accountMenuOpen = false;
 let warningDismissal;
@@ -4166,8 +4169,10 @@ function renderM3FormPane(pane, opts = {}) {
   const hint = el('div', 'form-hint');
   hint.append(icon('lock'), el('span', '', savedPassword ? '登录信息与备注仅加密保存在这台电脑上。' : '账号密码只加密保存在这台电脑上。'));
   form.append(hint);
-  const alt = btn('登录不上？改用浏览器窗口登录', 'btn-quiet btn-sm login-alt', () => startLoginWindow(user.value, aliasInp.value.trim()));
-  alt.type = 'button';
+  const alt = btn('', 'btn-quiet btn-sm login-alt', () => startLoginWindow(user.value, aliasInp.value.trim()));
+  const altLink = el('span', 'login-alt-link', '改用浏览器窗口登录');
+  altLink.append(icon('external'));
+  alt.append(el('span', 'login-alt-q', '登录不上？'), altLink);
   alt.disabled = S.job.busy || !S.online;
   form.append(alt);
   const actions = el('div', 'sheet-actions'), submit = el('button', 'btn btn-primary login-submit', '登录作业通');
@@ -4189,6 +4194,7 @@ function renderM3FormPane(pane, opts = {}) {
       return;
     }
     loginAliasDraft = alias;
+    loginAttempt = {user: username, window: false};
     pw.value = '';
     submit.disabled = true;
     const backBtn = $('#m3-back-list');
@@ -4350,6 +4356,29 @@ function renderLogin(opts = {}) {
     body.append(actions);
     return;
   }
+  if (loginPhase === 'failed' && !loginAttempt.window && loginFails.n >= LOGIN_FAILS_TO_SUGGEST) {
+    // 连续多次没登录上：不再只给“重新输入”，直接建议改用官网页面登录。
+    const box = el('div', 'login-suggest'), ic = el('div', 'login-suggest-icon');
+    ic.append(icon('external'));
+    box.append(ic, titled('login-title', '换个方式登录？'),
+      el('p', 'sheet-text', `这个账号已经连续 ${loginFails.n} 次没登录上。可以在学习通官网页面上登录（支持扫码和验证码），助手会自动接收登录状态。`));
+    if (loginError) box.append(el('p', 'login-suggest-reason', '最近一次：' + loginError));
+    const actions = el('div', 'sheet-actions login-suggest-actions');
+    actions.append(btn('继续用密码', '', () => {
+      loginPhase = 'form';
+      loginView = 'form';
+      loginError = '';
+      renderLogin({rebuildForm: true});
+      const acc = $('#login-account');
+      if (acc) acc.value = account;
+      const aliasEl = $('#login-alias');
+      if (aliasEl && loginAliasDraft) aliasEl.value = loginAliasDraft;
+      $('#login-password')?.focus({preventScroll: true});
+    }), Object.assign(btn('打开登录窗口', 'btn-primary', () => startLoginWindow(account, loginAliasDraft)), {disabled: S.job.busy || !S.online}));
+    box.append(actions);
+    body.append(box);
+    return;
+  }
   if (loginPhase === 'failed') {
     const hero = el('div', 'result-hero'), ic = el('div', 'result-icon fail');
     ic.append(icon('alert'));
@@ -4494,6 +4523,7 @@ async function startLoginWindow(username, alias) {
     return;
   }
   loginError = '';
+  loginAttempt = {user: username, window: true};
   const extra = {window: true, username, add_account: loginAddMode};
   if (alias) { extra.alias = alias; loginAliasDraft = alias; }
   if (await startAction('login', null, extra)) {
@@ -4506,6 +4536,11 @@ function loginDone(job) {
   if (ok && job.result?.warning) toast(job.message, 'warn');
   loginPhase = ok ? 'success' : 'failed';
   loginError = ok ? '' : job.message || '登录失败，请重试';
+  if (ok) loginFails = {user: '', n: 0};
+  else if (!loginAttempt.window && loginAttempt.user) {
+    if (loginFails.user !== loginAttempt.user) loginFails = {user: loginAttempt.user, n: 0};
+    loginFails.n += 1;
+  }
   if ($('#login-dialog').open) {
     if (ok) playLoginA4Ending();
     else renderLogin();
