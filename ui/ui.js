@@ -2877,6 +2877,36 @@ function watchQuestions() {
       e.preventDefault();
       dots.scrollLeft += e.deltaY;
     }, {passive: false});
+    // Mouse drag swipes the strip; touch already scrolls natively.
+    let drag = null;
+    dots.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse' || e.button !== 0 || dots.scrollWidth <= dots.clientWidth) return;
+      drag = {x: e.clientX, left: dots.scrollLeft, id: e.pointerId, moved: false};
+    });
+    dots.addEventListener('pointermove', e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const dx = e.clientX - drag.x;
+      if (!drag.moved && Math.abs(dx) < 5) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        dots.setPointerCapture(drag.id);
+        dots.classList.add('dragging');
+      }
+      dots.scrollLeft = drag.left - dx;
+    });
+    const endDrag = e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      if (drag.moved) {
+        dots.classList.remove('dragging');
+        // A drag must not also jump to the number it ended on.
+        const swallow = ev => { ev.stopPropagation(); ev.preventDefault(); };
+        dots.addEventListener('click', swallow, {capture: true, once: true});
+        setTimeout(() => dots.removeEventListener('click', swallow, {capture: true}), 0);
+      }
+      drag = null;
+    };
+    dots.addEventListener('pointerup', endDrag);
+    dots.addEventListener('pointercancel', endDrag);
   }
   updateQnavEdges(dots);
 }
