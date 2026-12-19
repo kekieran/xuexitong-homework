@@ -11,19 +11,11 @@ CHAOXING_BASE_URL = 'https://i.chaoxing.com/base'
 _DEFAULT_CHAOXING_BASE_URL = CHAOXING_BASE_URL
 NOTICE_API_URL = 'https://notice.chaoxing.com/pc/notice/getNoticeList'
 
-FALLBACK_ORIGIN = 'https://mooc.istudy.szpu.edu.cn'
-FALLBACK_AUTH_ORIGIN = 'https://passport.istudy.szpu.edu.cn'
-FALLBACK_FID = '1860'
-FALLBACK_ASSET_HOSTS = ('mooc.istudy.szpu.edu.cn', 'cs.istudy.szpu.edu.cn')
+# Chaoxing's central lab-report site serves every school (selected by fid).
+CENTRAL_LAB_HOST = 'jcxygl.chaoxing.com'
 
-KNOWN_SCHOOL_SITES = {
-    '1860': {
-        'school_name': '深圳职业技术大学',
-        'school_origin': FALLBACK_ORIGIN,
-        'auth_origin': FALLBACK_AUTH_ORIGIN,
-        'asset_hosts': list(FALLBACK_ASSET_HOSTS),
-    }
-}
+# Every school-specific address is discovered per account at sign-in or from
+# notice links and stored in school_config.json; no school is built in.
 
 SCHOOL_FILE = runtime.DATA_DIR / 'school_config.json'
 _DEFAULT_SCHOOL_FILE = SCHOOL_FILE
@@ -186,15 +178,12 @@ def is_chaoxing_only():
 
 
 def has_school_site():
+    """True once a school-hosted site has been discovered for this account."""
     cfg = load_config()
-    if cfg['mode'] == 'chaoxing_only':
-        return False
-    if cfg['mode'] == 'school_site':
-        return bool(cfg['school_origin'])
-    return True
+    return cfg['mode'] == 'school_site' and bool(cfg['school_origin'])
 
 
-def school_origin(default=FALLBACK_ORIGIN):
+def school_origin(default=''):
     cfg = load_config()
     if cfg['mode'] == 'chaoxing_only':
         return ''
@@ -203,7 +192,7 @@ def school_origin(default=FALLBACK_ORIGIN):
     return default
 
 
-def school_fid(default=FALLBACK_FID):
+def school_fid(default=''):
     cfg = load_config()
     if cfg['fid']:
         return cfg['fid']
@@ -212,7 +201,7 @@ def school_fid(default=FALLBACK_FID):
     return default
 
 
-def auth_origin(default=FALLBACK_AUTH_ORIGIN):
+def auth_origin(default=''):
     cfg = load_config()
     if cfg['mode'] == 'chaoxing_only':
         return ''
@@ -257,9 +246,6 @@ def is_school_host(hostname):
                 return True
     if host in (cfg.get('asset_hosts') or ()):
         return True
-    if cfg['mode'] != 'chaoxing_only':
-        if host == 'istudy.szpu.edu.cn' or host.endswith('.istudy.szpu.edu.cn'):
-            return True
     return False
 
 
@@ -276,8 +262,6 @@ def is_school_auth_host(hostname):
         l_host = (urlsplit(cfg['login_url']).hostname or '').lower()
         if l_host and host == l_host and not _is_chaoxing_domain(l_host):
             return True
-    if cfg['mode'] != 'chaoxing_only' and host == 'passport.istudy.szpu.edu.cn':
-        return True
     return False
 
 
@@ -308,8 +292,6 @@ def is_asset_host(hostname):
     cfg = load_config()
     if host in (cfg.get('asset_hosts') or ()):
         return True
-    if cfg['mode'] != 'chaoxing_only' and host in FALLBACK_ASSET_HOSTS:
-        return True
     return False
 
 
@@ -333,7 +315,6 @@ def is_platform_host(hostname):
         _is_chaoxing_domain(host)
         or is_school_host(host)
         or is_school_auth_host(host)
-        or host in {'mooc.istudy.szpu.edu.cn', 'passport.istudy.szpu.edu.cn'}
     )
 
 
@@ -347,9 +328,9 @@ def is_platform_url(url):
 
 
 def lab_hosts():
-    hosts = {'jcxygl.chaoxing.com', 'mooc.istudy.szpu.edu.cn'}
+    hosts = {CENTRAL_LAB_HOST}
     cfg = load_config()
-    if cfg.get('school_origin'):
+    if cfg['mode'] == 'school_site' and cfg.get('school_origin'):
         s_host = (urlsplit(cfg['school_origin']).hostname or '').lower()
         if s_host:
             hosts.add(s_host)
@@ -493,9 +474,6 @@ def _prefer_https_origin(context, origin, fid=''):
     if parsed.scheme != 'http' or parsed.port is not None or not host or _is_reserved_host(host):
         return origin, None
     https_origin = f'https://{parsed.netloc}'
-    known = KNOWN_SCHOOL_SITES.get(str(fid or ''), {})
-    if known.get('school_origin') == https_origin and known.get('auth_origin'):
-        return https_origin, None
     if context is not None and getattr(context, 'request', None) is not None:
         https_res = _probe_school_login_entry(context, https_origin, fid=fid)
         if https_res[0] or https_res[1] != f'{https_origin}/visit/interaction':
@@ -540,11 +518,7 @@ def note_notice_url(url, context=None):
                     save_config(latest)
         return False
     eff_fid = fid or cfg.get('fid') or ''
-    known = KNOWN_SCHOOL_SITES.get(eff_fid, {})
-    if known.get('school_origin') == origin and known.get('auth_origin'):
-        a_origin = known['auth_origin']
-        login_url = f'{a_origin}/login?fid={eff_fid}&refer={quote(origin + "/visit/interaction", safe="")}'
-    elif cached_probe is not None:
+    if cached_probe is not None:
         a_origin, login_url = cached_probe
     else:
         a_origin, login_url = _probe_school_login_entry(context, origin, fid=eff_fid)
@@ -598,11 +572,6 @@ def discover_school(context, state=None, username=None):
         except Exception:
             pass
 
-    if not candidate_origin and fid in KNOWN_SCHOOL_SITES:
-        known = KNOWN_SCHOOL_SITES[fid]
-        candidate_origin = known['school_origin']
-        school_name = school_name or known.get('school_name', '')
-
     req = getattr(context, 'request', None)
     if req and hasattr(req, 'get') and not (candidate_origin and fid and school_name and CHAOXING_BASE_URL == _DEFAULT_CHAOXING_BASE_URL):
         try:
@@ -641,12 +610,9 @@ def discover_school(context, state=None, username=None):
             if candidate_origin:
                 break
 
-    if not candidate_origin and fid in KNOWN_SCHOOL_SITES:
-        known = KNOWN_SCHOOL_SITES[fid]
-        candidate_origin = known['school_origin']
-        school_name = school_name or known.get('school_name', '')
-
-    if not candidate_origin and req and hasattr(req, 'post') and fetched_base:
+    # The notice list is Chaoxing's own API and links to the school's site for
+    # every school; it is also the fallback when the base page refuses the session.
+    if not candidate_origin and req and hasattr(req, 'post') and (fetched_base or fid or uid):
         try:
             resp = req.post(
                 NOTICE_API_URL,
@@ -683,29 +649,21 @@ def discover_school(context, state=None, username=None):
 
     if candidate_origin:
         candidate_origin, cached_probe = _prefer_https_origin(context, candidate_origin, fid=fid)
-        known = KNOWN_SCHOOL_SITES.get(fid, {})
         if (cfg.get('mode') == 'school_site' and cfg.get('school_origin') == candidate_origin
                 and cfg.get('auth_origin') and cfg.get('login_url') and (not fid or prev_fid == fid)):
             a_origin = cfg['auth_origin']
             login_url = cfg['login_url']
             if fid and 'fid=0' in login_url:
                 login_url = re.sub(r'([?&])fid=0\b', rf'\g<1>fid={fid}', login_url, count=1)
-        elif known.get('school_origin') == candidate_origin and known.get('auth_origin'):
-            a_origin = known['auth_origin']
-            login_url = f'{a_origin}/login?fid={fid or FALLBACK_FID}&refer={quote(candidate_origin + "/visit/interaction", safe="")}'
         elif cached_probe is not None:
             a_origin, login_url = cached_probe
         else:
             a_origin, login_url = _probe_school_login_entry(context, candidate_origin, fid=fid)
-        if not a_origin and known.get('school_origin') == candidate_origin:
-            a_origin = known.get('auth_origin', '')
-            if a_origin and not login_url:
-                login_url = f'{a_origin}/login?refer={quote(candidate_origin + "/visit/interaction", safe="")}'
         cfg['mode'] = 'school_site'
         cfg['school_origin'] = candidate_origin
         cfg['auth_origin'] = a_origin
         cfg['login_url'] = login_url or f'{candidate_origin}/visit/interaction'
-        cfg['asset_hosts'] = _derive_asset_hosts(candidate_origin, known.get('asset_hosts', ()))
+        cfg['asset_hosts'] = _derive_asset_hosts(candidate_origin)
     else:
         cfg['mode'] = 'chaoxing_only'
         cfg['school_origin'] = ''

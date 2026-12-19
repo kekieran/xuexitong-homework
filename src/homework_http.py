@@ -24,7 +24,11 @@ _USER_AGENT = (
 )
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _POOL_IDLE_SEC = 25.0
-_MAX_PER_HOST = 4
+_MAX_IDLE_PER_HOST = 8
+# Concurrent requests per host. Measured 2026-12-19 on a 40-course account with
+# shared keep-alive connections: 6 refreshed ~25% faster than 4 with no errors or
+# 429/503. A 429/503 still drops that host to one request at a time for a while.
+_MAX_PER_HOST = 6
 # Unstable links drop TLS connections mid-read ("UNEXPECTED_EOF"). Safe
 # (GET/HEAD) requests are retried on a fresh connection after a short pause.
 # Timeouts are not retried: each already cost the full timeout, and retrying
@@ -291,8 +295,10 @@ class FastCookieContext:
         self.session_path = Path(session_path) if session_path else None
         self.run_in_browser = run_in_browser
         self._lock = threading.RLock()
-        self._tls = threading.local()
-        self._all_pools: list[dict] = []
+        # Idle keep-alive connections shared by every thread, per (scheme, host, port).
+        # Each new TLS handshake costs 1-2.5 s on slow links and sometimes times out,
+        # so connections must outlive the short-lived worker threads of one refresh.
+        self._idle_conns: dict[tuple[str, str, int], list[tuple[object, float]]] = {}
         self._host_limit = max(1, min(_MAX_PER_HOST, int(max_per_host)))
         self._host_semaphores: dict[str, threading.BoundedSemaphore] = {}
         self._throttled_hosts: dict[str, float] = {}
@@ -437,14 +443,14 @@ class FastCookieContext:
 
     def close(self):
         self.save_storage_state()
-        for pool in list(self._all_pools):
-            for entry in list(pool.values()):
-                conn = entry[0]
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            pool.clear()
+        with self._lock:
+            entries = [entry for idle in self._idle_conns.values() for entry in idle]
+            self._idle_conns.clear()
+        for conn, _used_at in entries:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _host_semaphore(self, host: str) -> threading.BoundedSemaphore:
         key = (host or '').strip().lower()
@@ -487,33 +493,34 @@ class FastCookieContext:
                 self._host_serial_locks[key] = lock
             return lock
 
-    def _thread_pool(self) -> dict:
-        pool = getattr(self._tls, 'pool', None)
-        if pool is None:
-            pool = {}
-            self._tls.pool = pool
-            with self._lock:
-                self._all_pools.append(pool)
-        return pool
-
     def _get_conn(self, scheme: str, host: str, port: int, timeout_sec: float):
-        pool = self._thread_pool()
         key = (scheme, host, port)
-        cached = pool.pop(key, None)
-        if cached is not None:
-            conn, used_at = cached
-            if time.monotonic() - used_at < _POOL_IDLE_SEC:
-                conn.timeout = timeout_sec
-                if getattr(conn, 'sock', None) is not None:
-                    try:
-                        conn.sock.settimeout(timeout_sec)
-                    except OSError:
-                        pass
-                return conn, True
+        now = time.monotonic()
+        reuse = None
+        with self._lock:
+            idle = self._idle_conns.get(key) or []
+            # Entries are in put order, so the expired ones are at the front.
+            cut = 0
+            while cut < len(idle) and now - idle[cut][1] >= _POOL_IDLE_SEC:
+                cut += 1
+            expired = [conn for conn, _ in idle[:cut]]
+            del idle[:cut]
+            if idle:
+                # Most recently used: the least likely to have been dropped by the server.
+                reuse = idle.pop()[0]
+        for conn in expired:
             try:
                 conn.close()
             except Exception:
                 pass
+        if reuse is not None:
+            reuse.timeout = timeout_sec
+            if getattr(reuse, 'sock', None) is not None:
+                try:
+                    reuse.sock.settimeout(timeout_sec)
+                except OSError:
+                    pass
+            return reuse, True
         if scheme == 'https':
             if http.client.HTTPSConnection is _DEFAULT_HTTPS_CONNECTION:
                 conn = _FastHTTPSConnection(host, port=port, timeout=timeout_sec, context=self._ssl_ctx)
@@ -527,14 +534,19 @@ class FastCookieContext:
         return conn, False
 
     def _put_conn(self, scheme: str, host: str, port: int, conn):
-        pool = self._thread_pool()
-        old = pool.get((scheme, host, port))
-        if old is not None and old[0] is not conn:
+        key = (scheme, host, port)
+        with self._lock:
+            idle = self._idle_conns.setdefault(key, [])
+            idle[:] = [entry for entry in idle if entry[0] is not conn]
+            idle.append((conn, time.monotonic()))
+            # The host semaphore already bounds this; the cap only guards odd callers.
+            surplus = idle[:-_MAX_IDLE_PER_HOST] if len(idle) > _MAX_IDLE_PER_HOST else []
+            del idle[:len(surplus)]
+        for old, _used_at in surplus:
             try:
-                old[0].close()
+                old.close()
             except Exception:
                 pass
-        pool[(scheme, host, port)] = (conn, time.monotonic())
 
     def _single_hop(self, method: str, url: str, headers: dict[str, str], body: bytes | None,
                     timeout_sec: float, *, idempotent: bool = False):

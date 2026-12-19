@@ -1297,7 +1297,7 @@ def _school_site_unreachable():
 
 def _is_school_origin(origin):
     host = (urlsplit(str(origin or '')).hostname or '').lower()
-    return bool(host) and (school.is_school_host(host) or host.endswith('.istudy.szpu.edu.cn'))
+    return bool(host) and school.is_school_host(host)
 
 
 def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _sink=None):
@@ -1334,7 +1334,7 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
                     if s_host and item.get('host') == s_host:
                         add({
                             'origin': item.get('origin') or s_origin,
-                            'fid': item.get('fid') or school.school_fid(lab.DEFAULT_FID),
+                            'fid': item.get('fid') or school.school_fid(''),
                             'course_id': item.get('course_id'),
                             'course': item.get('course_name') or '',
                             'title': item.get('course_name') or '',
@@ -1346,8 +1346,8 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
             stats['warnings'].extend(warnings)
             for target in discovered:
                 add(target)
-        active_origin = school.school_origin(lab.DEFAULT_ORIGIN)
-        active_fid = school.school_fid(lab.DEFAULT_FID)
+        active_origin = school.school_origin('')
+        active_fid = school.school_fid('')
         if active_origin and active_fid:
             add({'origin': active_origin, 'fid': active_fid, 'course_id': '0'})
     for key, record in records_view.items():
@@ -1363,8 +1363,8 @@ def collect_lab_reports(context, state, stats, only=None, *, _snapshot=None, _si
                 raw = record.get(field) or ''
                 course_id = dom.query_params(raw).get('courseid')
                 host = urlsplit(raw).hostname
-                if (host == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(host)) and course_id:
-                    add({'origin': f'https://{host}', 'fid': school.school_fid(lab.DEFAULT_FID),
+                if school.is_school_host(host) and course_id and school.school_fid(''):
+                    add({'origin': f'https://{host}', 'fid': school.school_fid(''),
                          'course_id': course_id, 'course': record.get('course', '')})
 
     session_keys = list(dict.fromkeys((t['origin'], t['fid']) for t in targets.values()))
@@ -1488,7 +1488,7 @@ def _active_school_course_links(records):
             raw = r.get(name) or ''
             host = urlsplit(raw).hostname
             course, clazz = dom.course_class_pair(raw)
-            if (host == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(host)) and course and clazz:
+            if school.is_school_host(host) and course and clazz:
                 yield host, course, clazz, r.get('course', '')
 
 
@@ -1504,7 +1504,7 @@ def _known_targets_for_only(records_view, only):
             host = u.hostname or ''
             if not host or 'notice.' in host or 'passport' in host:
                 continue
-            if host == 'mooc1.chaoxing.com' or host == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(host):
+            if host == 'mooc1.chaoxing.com' or school.is_school_host(host):
                 targets[(host, only[0], only[1])] = r.get('course', '') or targets.get((host, only[0], only[1]), '')
                 break
     return targets
@@ -1758,7 +1758,7 @@ def collect_exams(context, state, stats, *, only=None, _snapshot=None, _sink=Non
 
     def _fetch_one(item):
         (host, cid, clazz), course_name = item
-        prefix = '/mooc-ans' if (host == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(host)) else '/exam-ans'
+        prefix = '/mooc-ans' if school.is_school_host(host) else '/exam-ans'
         exam_url = f'https://{host}{prefix}/exam/phone/task-list?courseId={cid}&classId={clazz}'
         try:
             markup, base = fetch_html(context, exam_url)
@@ -1999,7 +1999,7 @@ def asset_downloader(context):
     def download(url):
         u = urlsplit(url)
         host = u.hostname or ''
-        if u.scheme not in {'https', 'http'} or not (host.endswith(('.chaoxing.com', '.chaoxing.com.cn', '.chaoxing.net')) or host in {'mooc.istudy.szpu.edu.cn', 'cs.istudy.szpu.edu.cn'} or school.is_asset_host(host)):
+        if u.scheme not in {'https', 'http'} or not (host.endswith(('.chaoxing.com', '.chaoxing.com.cn', '.chaoxing.net')) or school.is_asset_host(host)):
             return url
         name = hashlib.sha256(url.encode()).hexdigest()[:32]
         folder = CONTENT_DIR / 'assets'
@@ -3004,7 +3004,7 @@ def _collect_top_level_parallel(context, state, stats):
             url = payload.get('entry_url') or ''
             u = urlsplit(url)
             course, clazz = dom.course_class_pair(url)
-            if (u.hostname == 'mooc.istudy.szpu.edu.cn' or school.is_school_host(u.hostname)) and course and clazz:
+            if school.is_school_host(u.hostname) and course and clazz:
                 if (course, clazz) not in known_school_pairs:
                     extra_pairs.add((course, clazz))
         for pair in sorted(extra_pairs):
@@ -3563,12 +3563,12 @@ LOGIN_TARGET_PLATFORM = None
 # pair for the in-app flow - its school entry carries fid/refer and lands on the
 # form directly - so this table is the minimal equivalent, not a copy to sync.
 LOGIN_URLS = {'chaoxing': 'https://passport2.chaoxing.com/login?refer=' + quote(NOTICE_URL, safe=''),
-              'school': 'https://passport.istudy.szpu.edu.cn/'}
+              'school': ''}
 
 
 def login_page_platform(url):
     parsed = urlsplit(url)
-    if parsed.hostname == 'passport.istudy.szpu.edu.cn' or school.is_school_auth_host(parsed.hostname):
+    if school.is_school_auth_host(parsed.hostname):
         return 'school'
     if parsed.hostname in {'passport2.chaoxing.com', 'passport2.chaoxing.com.cn'} or (
             parsed.hostname == 'notice.chaoxing.com' and parsed.path.startswith('/pc/notice/')):
@@ -3593,8 +3593,11 @@ def navigate_login_target(browser, target_id, url):
 
 
 def _login_mode_url(platform):
-    if platform == 'school' and LOGIN_URLS.get('school') == 'https://passport.istudy.szpu.edu.cn/':
-        return school.school_login_url() or school.auth_origin() or LOGIN_URLS['school']
+    if platform == 'school' and not LOGIN_URLS.get('school'):
+        url = school.school_login_url() or school.auth_origin()
+        if not url:
+            raise RuntimeError('尚未识别到学校网站，请先登录学习通。')
+        return url
     return LOGIN_URLS[platform]
 
 

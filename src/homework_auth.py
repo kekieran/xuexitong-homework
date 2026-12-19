@@ -18,9 +18,11 @@ import homework_school as school
 
 _DEFAULT_SYNC_PLAYWRIGHT = sync_playwright
 
-SCHOOL_URL = 'https://mooc.istudy.szpu.edu.cn/visit/interaction'
+# The school site has no built-in address: it comes from the account's
+# discovered school_config (homework_school) and is skipped until one is known.
+SCHOOL_URL = ''
 SITES = {'chaoxing': engine.NOTICE_URL, 'school': SCHOOL_URL}
-LOGIN_URLS = dict(SITES, school='https://passport.istudy.szpu.edu.cn/login?fid=1860&refer=' + quote(SCHOOL_URL, safe=''))
+LOGIN_URLS = dict(SITES)
 SITE_LABELS = {'chaoxing': '学习通', 'school': '学校站点'}
 CREDENTIAL_FILE = engine.runtime.DATA_DIR / 'login_credentials.bin'
 # Legacy compatibility attribute: never set to True by production code;
@@ -422,7 +424,7 @@ def credential_info():
 
 
 def probe(context, platform: str, *, timeout=PROBE_TIMEOUT_MS) -> bool:
-    if platform == 'school' and not _custom_sites() and school.is_chaoxing_only():
+    if platform == 'school' and not _custom_sites() and not school.has_school_site():
         return probe(context, 'chaoxing', timeout=timeout)
     site_url = _site_url(platform)
     response = None
@@ -767,13 +769,8 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                         if not _custom_sites() and cx_ok and school.load_config().get('mode') == 'unknown':
                             known_user = credentials[0] if credentials else (credential_info().get('username') or '').strip()
                             school.discover_school(active_context, username=known_user or None)
-                    elif name == 'school' and not _custom_sites() and school.is_chaoxing_only():
+                    elif name == 'school' and not _custom_sites() and not school.has_school_site():
                         sites['school'] = bool(sites.get('chaoxing', False))
-                    elif name == 'school' and not _custom_sites() and school.load_config().get('mode') == 'unknown' and not sites.get('chaoxing'):
-                        try:
-                            sites['school'] = probe(active_context, 'school')
-                        except RuntimeError:
-                            sites['school'] = False
                     else:
                         try:
                             sites[name] = probe(active_context, name)
@@ -820,7 +817,7 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                             if not pw_sites[platform]:
                                 if not supplied and (platform in restored_in_round or not can_attempt_restore(platform, force_restore=force_restore)):
                                     continue
-                                if platform == 'school' and not _custom_sites() and school.is_chaoxing_only():
+                                if platform == 'school' and not _custom_sites() and not school.has_school_site():
                                     pw_sites['school'] = bool(pw_sites.get('chaoxing', False))
                                     if pw_sites['school']:
                                         _record_site_success('school')
@@ -854,7 +851,7 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                                             except Exception:
                                                 pass
                                     if 'school' in pw_sites:
-                                        if school.is_chaoxing_only():
+                                        if not school.has_school_site():
                                             pw_sites['school'] = True
                                         elif school.load_config().get('mode') == 'school_site':
                                             if account_changed or not school._is_chaoxing_domain(urlsplit(_site_url('school')).hostname):
@@ -920,7 +917,7 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                     if not sites[platform]:
                         if not supplied and (platform in restored_in_round or not can_attempt_restore(platform, force_restore=force_restore)):
                             continue
-                        if platform == 'school' and not _custom_sites() and school.is_chaoxing_only():
+                        if platform == 'school' and not _custom_sites() and not school.has_school_site():
                             sites['school'] = bool(sites.get('chaoxing', False))
                             if sites['school']:
                                 _record_site_success('school')
@@ -954,7 +951,7 @@ def status(username=None, password=None, *, restore=False, force_restore=False,
                                     except Exception:
                                         pass
                             if 'school' in sites:
-                                if school.is_chaoxing_only():
+                                if not school.has_school_site():
                                     sites['school'] = True
                                 elif school.load_config().get('mode') == 'school_site':
                                     if account_changed or not school._is_chaoxing_domain(urlsplit(_site_url('school')).hostname):

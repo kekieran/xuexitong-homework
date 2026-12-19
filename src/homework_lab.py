@@ -22,9 +22,11 @@ import homework_school as school
 
 
 SOURCE_KIND = 'lab_report'
-DEFAULT_ORIGIN = 'https://mooc.istudy.szpu.edu.cn'
-DEFAULT_FID = '1860'
-ALLOWED_HOSTS = {'mooc.istudy.szpu.edu.cn', 'jcxygl.chaoxing.com'}
+# No school is built in: a report's origin/fid always come from the account's
+# discovered school (homework_school) or from Chaoxing's central lab site.
+DEFAULT_ORIGIN = ''
+DEFAULT_FID = ''
+ALLOWED_HOSTS = {school.CENTRAL_LAB_HOST}
 READ_PATHS = {
     'list': '/labTemplate/report/my/index',
     'report': '/labTemplate/report/edit',
@@ -249,7 +251,11 @@ def _extract_compliance(fill, data=None):
     return compliance
 
 
-def candidate_from_row(row, origin=DEFAULT_ORIGIN, fid=DEFAULT_FID, now=None):
+def candidate_from_row(row, origin=None, fid=None, now=None):
+    if origin is None:
+        origin = DEFAULT_ORIGIN or school.school_origin('')
+    if fid is None:
+        fid = DEFAULT_FID or school.school_fid('')
     if not isinstance(row, dict):
         return None
     row = {k: v for k, v in row.items() if k not in _PRIVACY_KEYS}

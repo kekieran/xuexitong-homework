@@ -17,10 +17,12 @@ import homework_http as http_pool
 import homework_school as school
 
 
-ORIGIN = 'https://mooc.istudy.szpu.edu.cn'
-FID = '1860'
-CATALOG_URL = ORIGIN + '/visit/interaction'
-LIST_URL = ORIGIN + '/mooc-ans/visit/courselistdata'
+# Empty by default: endpoints come from the account's discovered school site.
+# (Tests may set these four to pin a fixed site.)
+ORIGIN = ''
+FID = ''
+CATALOG_URL = ''
+LIST_URL = ''
 _DEFAULT_ORIGIN = ORIGIN
 _DEFAULT_FID = FID
 _DEFAULT_CATALOG_URL = CATALOG_URL
@@ -41,12 +43,10 @@ def _active_endpoints():
     if (ORIGIN != _DEFAULT_ORIGIN or FID != _DEFAULT_FID
             or CATALOG_URL != _DEFAULT_CATALOG_URL or LIST_URL != _DEFAULT_LIST_URL):
         return ORIGIN, FID, CATALOG_URL, LIST_URL
-    if school.is_chaoxing_only():
+    if not school.has_school_site():
         return '', '', '', ''
-    origin = school.school_origin(ORIGIN)
-    fid = school.school_fid(FID)
-    if origin == ORIGIN:
-        return ORIGIN, fid, CATALOG_URL, LIST_URL
+    origin = school.school_origin('')
+    fid = school.school_fid('')
     return origin, fid, origin + '/visit/interaction', origin + '/mooc-ans/visit/courselistdata'
 
 
@@ -358,7 +358,7 @@ def _resolve_ananas_object(context, origin: str, object_id: str) -> dict:
 def match_course_materials(context, record: dict, *, docs_dir: Path | None = None) -> dict:
     """Non-blocking cross-module lookup of course chapters & materials for a lab report."""
     lab_info = record.get('lab_report') or {}
-    origin = str(lab_info.get('origin') or ORIGIN).rstrip('/')
+    origin = str(lab_info.get('origin') or ORIGIN or school.school_origin('')).rstrip('/')
     course_id = str(lab_info.get('course_id') or '').strip()
     section_id = str(lab_info.get('section_id') or lab_info.get('mooc_course_section_id') or '').strip()
     report_title = str(record.get('title') or '')

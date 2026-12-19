@@ -39,7 +39,7 @@ def platform(record):
         return 'lab'
     for field in ('entry_url', 'work_url', 'answer_url', 'list_url'):
         host = urlsplit(record.get(field) or '').hostname or ''
-        if school.is_school_host(host) or host == 'istudy.szpu.edu.cn' or host.endswith('.istudy.szpu.edu.cn'):
+        if school.is_school_host(host):
             return 'school'
         if host == 'chaoxing.com' or host.endswith('.chaoxing.com'):
             return 'chaoxing'

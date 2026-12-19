@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import homework_lab as lab
 import homework_runtime as runtime
+import homework_school as school
 
 
 _FIELDS = {
@@ -423,8 +424,10 @@ def _fill_type1_office_form(page, context, fresh, questions, answers, local_file
                             preload_store=None):
     """Open office.chaoxing.com edit/apply page via precast POST and fill all editable fields."""
     details = fresh.get('lab_report') or {}
-    origin = details.get('origin') or lab.DEFAULT_ORIGIN
-    fid = details.get('fid') or lab.DEFAULT_FID
+    origin = details.get('origin') or school.school_origin('')
+    fid = details.get('fid') or school.school_fid('')
+    if not origin or not fid:
+        raise RuntimeError('缺少实验报告所属学校信息，请在原网页完成。')
     report_id = details.get('report_id')
     bind_form_id = details.get('bind_form_id')
     fill_id = details.get('fill_id') or 0

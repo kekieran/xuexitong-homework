@@ -648,8 +648,6 @@ def sync_active_metadata(*, context=None, username: str = '', base_dir: Path | s
                     meta['username'] = _normalize_username(scfg.get('account'))
             except Exception:
                 pass
-        elif not meta.get('school_name') and (meta.get('username') or uid):
-            meta['school_name'] = '深圳职业技术大学'
         if uid:
             meta['uid'] = uid
         engine = sys.modules.get('homework_engine')

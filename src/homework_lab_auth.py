@@ -16,11 +16,11 @@ import homework_school as school
 CENTRAL_ORIGIN = 'https://jcxygl.chaoxing.com'
 LOGIN_REQUIRED = 'LOGIN_REQUIRED:实验报告需要重新登录'
 NETWORK_ERROR = '实验报告登录核对失败，请检查网络后重试'
-_ORIGINS = {'https://mooc.istudy.szpu.edu.cn', CENTRAL_ORIGIN}
-_BRIDGE_ORIGIN = 'https://passport.istudy.szpu.edu.cn'
+_ORIGINS = {CENTRAL_ORIGIN}
+# Stage 0 of the bridge is the account's own school passport (discovered, see
+# homework_school.auth_origin); stages 1-2 are Chaoxing's shared hosts.
 _BRIDGE_PATH = '/api/otherdomaincookie'
 _REDIRECT_STAGES = {
-    ('passport.istudy.szpu.edu.cn', _BRIDGE_PATH): 0,
     ('passport2.chaoxing.com', '/api/302ohterdomain'): 1,
     ('jcxygl.chaoxing.com', '/lab'): 2,
     ('jcxygl.chaoxing.com', '/lab/'): 2,
@@ -67,7 +67,7 @@ def _redirect_stage(url):
         stage = _REDIRECT_STAGES.get((parsed.hostname, parsed.path))
         if stage is not None:
             return stage
-        bridge_host = urlsplit(school.auth_origin(_BRIDGE_ORIGIN)).hostname
+        bridge_host = urlsplit(school.auth_origin('')).hostname
         if bridge_host and parsed.hostname == bridge_host and parsed.path == _BRIDGE_PATH:
             return 0
         return None
@@ -76,7 +76,10 @@ def _redirect_stage(url):
 
 
 def _school_bridge(context, fid):
-    bridge_origin = school.auth_origin(_BRIDGE_ORIGIN) or _BRIDGE_ORIGIN
+    bridge_origin = school.auth_origin('')
+    if not bridge_origin:
+        # Without a discovered school sign-in site there is no bridge to use.
+        raise RuntimeError(LOGIN_REQUIRED)
     backurl = CENTRAL_ORIGIN + '/lab/#/redirect?' + urlencode({
         'key': 'labTemplate/report/passportRedirect', 'fid': fid,
     })
@@ -159,7 +162,7 @@ def ensure_session(context, origin, fid):
         if use_cache:
             context._lab_session_cache[(origin, fid)] = (origin, time.monotonic())
         return origin
-    allowed_fids = {'1860'} | ({school.school_fid('')} - {''})
+    allowed_fids = {school.school_fid('')} - {''}
     if code != 1005 or fid not in allowed_fids:
         raise RuntimeError(LOGIN_REQUIRED)
     _school_bridge(context, fid)
