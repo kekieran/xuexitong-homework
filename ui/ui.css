@@ -12,7 +12,8 @@
   --text:#1f1e1d;
   --text-2:#3d3c38;
   --muted:#6b6962;
-  --faint:#9a978d;
+  /* 最浅的一级文字色：在主背景、侧栏和浅底色上都要保证 4.5:1 的对比度 */
+  --faint:#716e66;
   --clay:#c96442;
   --clay-hover:#b3553a;
   --clay-deep:#8f3f27;
@@ -140,7 +141,7 @@ a:hover{color:var(--clay-deep)}
 @keyframes tab-panel-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .list-section{display:flex;align-items:center;gap:6px;margin:14px 10px 4px;font-size:11.5px;font-weight:600;color:var(--faint);letter-spacing:.3px}
 .list-section .icon{width:13px;height:13px}
-.list-section.urgent{color:var(--clay)}
+.list-section.urgent{color:var(--clay-deep)}
 .list-section.soon{color:var(--warn)}
 .item{position:relative;display:block;width:100%;text-align:left;border:0;border-radius:10px;background:none;padding:9px 10px 10px 12px;margin:1px 0;color:var(--text);transition:background .12s}
 .item:hover{background:var(--hover)}
@@ -151,7 +152,7 @@ a:hover{color:var(--clay-deep)}
 .item-foot{display:flex;align-items:center;gap:8px;margin-top:6px;min-width:0}
 .due{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;white-space:nowrap;color:var(--muted);font-variant-numeric:tabular-nums}
 .due .icon{width:12px;height:12px}
-.due.urgent{color:var(--clay);font-weight:600}
+.due.urgent{color:var(--clay-deep);font-weight:600}
 .due.soon{color:var(--warn)}
 .due.unknown{color:var(--warn)}
 .due.past{color:var(--faint)}
@@ -1451,7 +1452,7 @@ dialog.sheet.closing{animation:sheet-out .2s var(--in) both}
 .tl-item:hover{background:rgba(255,255,255,.8);transform:translateX(3px);box-shadow:inset 0 1px 0 #fff,0 6px 18px -12px rgba(60,40,30,.35)}
 .tl-main{min-width:0;display:flex;flex-direction:column;gap:3px}
 .tl-main strong{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tl-sub{display:flex;align-items:center;gap:7px;font-size:12.5px;color:#8a877e;min-width:0}
+.tl-sub{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--muted);min-width:0}
 .tl-sep{color:var(--line-strong)}
 .tl-side{display:flex;flex-direction:column;align-items:flex-end;gap:2px;white-space:nowrap}
 .tl-left{font-size:13px;color:var(--muted)}
@@ -1463,7 +1464,7 @@ dialog.sheet.closing{animation:sheet-out .2s var(--in) both}
 .tl-anim .tl-head,.tl-anim .tl-label,.tl-anim .tl-item,.tl-anim .tl-more,.tl-anim .home-foot{animation:rise .6s cubic-bezier(.2,.8,.2,1) both;animation-delay:calc(var(--i,0) * 60ms)}
 .tl-anim .tl-rail{animation:tl-grow 1s .2s cubic-bezier(.2,.8,.2,1) both}
 @keyframes tl-grow{from{transform:scaleY(0)}to{transform:scaleY(1)}}
-.hero-course{display:flex;align-items:center;gap:7px;font-size:13px;color:#8a877e}
+.hero-course{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--muted)}
 .hero-titles h1{font-family:var(--serif);font-weight:400;font-size:34px;line-height:1.15;letter-spacing:-.01em}
 .island-ic.bare{background:none;box-shadow:none;width:22px;height:22px}
 .island-ct.island-panel.bare{align-items:center;justify-content:center;text-align:center}
@@ -1565,6 +1566,7 @@ dialog::backdrop{background:rgba(31,30,29,.16);backdrop-filter:blur(4px) saturat
 .greet-line.far{stroke:#b9b3a6;stroke-width:1}
 .tl-head{align-items:flex-start}
 .tl-sum{font-size:15px;margin-top:2px}
+.home-warn{margin:14px 0 0}
 
 /* 底部栏 B：居中悬浮的玻璃胶囊（与灵动岛同材质） */
 .dock{background:linear-gradient(to top,rgba(250,249,245,.85) 30%,rgba(250,249,245,0))}
@@ -1799,7 +1801,7 @@ dialog::backdrop{background:rgba(31,30,29,.16);backdrop-filter:blur(4px) saturat
 .login-pane .form-hint{margin-top:18px;padding:0;border-radius:0;background:none;font-size:12px;color:var(--muted)}
 .login-pane .form-hint .icon{width:14px;height:14px}
 .login-pane .login-alt{margin-top:8px;margin-left:-8px;display:inline-flex;align-items:center;gap:2px;font-size:13px;color:var(--text-2)}
-.login-alt .login-alt-link{display:inline-flex;align-items:center;gap:4px;color:var(--clay);font-weight:500;text-decoration:underline;text-decoration-color:var(--clay-ring);text-underline-offset:3px}
+.login-alt .login-alt-link{display:inline-flex;align-items:center;gap:4px;color:var(--clay-hover);font-weight:500;text-decoration:underline;text-decoration-color:var(--clay-ring);text-underline-offset:3px}
 .login-alt .login-alt-link .icon{width:13px;height:13px}
 .login-alt:hover:not(:disabled) .login-alt-link{color:var(--clay-hover);text-decoration-color:currentColor}
 .login-alt:disabled .login-alt-link{color:var(--faint);text-decoration-color:var(--line-strong)}
@@ -1980,4 +1982,17 @@ dialog::backdrop{background:rgba(31,30,29,.16);backdrop-filter:blur(4px) saturat
   .lab-form-sheet{padding:14px}
   .lab-form-grid{grid-template-columns:1fr}
   .lab-form-grid>*{grid-column:span 1!important}
+}
+
+/* 窄屏（手机宽度）：手指点按的目标至少 44 像素高；放在文件末尾，覆盖前面同名规则。 */
+@media (max-width:520px){
+  /* 顶栏中间是灵动岛：左边留「列表」返回，「首页」缩成图标放到最右边，两者都不和岛重叠。 */
+  .topbar .back{min-height:44px}
+  .topbar .home-top{order:2;margin-left:auto;width:44px;min-height:44px;padding:0;gap:0;font-size:0}
+  .topbar .home-top .icon{width:18px;height:18px}
+  .qnav-dots{gap:6px}
+  .qdot{min-width:44px;height:44px;border-radius:10px;font-size:13px}
+  .choice-summary .link{display:inline-flex;align-items:center;min-height:44px;margin:-12px 0 -12px 4px;padding:0 10px;font-size:13px}
+  .dock-actions .btn{min-height:44px}
+  .dock-actions .icon-only{flex:0 0 44px}
 }

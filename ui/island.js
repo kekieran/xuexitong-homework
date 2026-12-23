@@ -265,6 +265,10 @@
   }
   // 状态角标：颜色取最严重的一条；只有「正在处理」时显示转圈，不显示数字。
   const TONE_RANK = {danger: 4, warn: 3, clay: 2, neutral: 1, ok: 0};
+  // 读屏文字：标题、简述、补充说明依次连起来；内容相同的部分只读一次。
+  function srLine(o) {
+    return [...new Set([o.title, typeof o.detail === 'string' ? o.detail : '', o.srText || ''].filter(Boolean))].join('：');
+  }
   function badgeInfo(list) {
     if (!list.length) return null;
     let tone = 'neutral';
@@ -277,7 +281,7 @@
     n.append(iconFactory(b.spinOnly ? 'loader' : b.tone === 'danger' || b.tone === 'warn' ? 'alert' : 'info'));
     if (!b.spinOnly) n.append(make('span', 'island-badge-n', String(b.count)));
     n.setAttribute('aria-hidden', 'true');
-    const sr = make('span', 'sr-only', '另有 ' + b.count + ' 条提示：' + list.map(o => [o.title, typeof o.detail === 'string' ? o.detail : '', o.srText || ''].filter(Boolean).join('：')).join('；'));
+    const sr = make('span', 'sr-only', '另有 ' + b.count + ' 条提示：' + list.map(srLine).join('；'));
     return [n, sr];
   }
   function buildRow(spec, extra, others = [], badge = null) {
@@ -306,7 +310,7 @@
     if (extra > 0) {
       ct.append(make('span', 'island-more', '+' + extra));
       // 收进「+N」的状态也写进读屏文字，信息不会因为被折叠而丢失。
-      ct.append(make('span', 'sr-only', others.map(o => [o.title, typeof o.detail === 'string' ? o.detail : '', o.srText || ''].filter(Boolean).join('：')).join('；')));
+      ct.append(make('span', 'sr-only', others.map(srLine).join('；')));
     }
     if (badge) ct.append(...buildBadge(badge.info, badge.list));
     if (spec.close) {

@@ -2248,8 +2248,9 @@ function renderWelcome() {
   const active = S.records.filter(r => r.group === 'active').sort(sorter('active'));
   const review = S.records.filter(r => r.group === 'review').length;
   const entering = S.navDir === 'left';
+  const updateWarnings = S.loaded ? visibleUpdateWarnings() : [];
   const welcomeSig = S.loaded
-    ? JSON.stringify([S.loadError, S.auth?.state, S.job.busy, S.online, S.lastSuccess, review, active.map(r => [r.key, r.deadline, progressFor(r).answered, progressFor(r).total])])
+    ? JSON.stringify([S.loadError, S.auth?.state, S.job.busy, S.online, S.lastSuccess, review, updateWarnings, active.map(r => [r.key, r.deadline, progressFor(r).answered, progressFor(r).total])])
     : '';
   if (!entering && welcomeSig && S.welcomeSig === welcomeSig && detail.querySelector('.welcome')) {
     S.navDir = '';
@@ -2274,6 +2275,18 @@ function renderWelcome() {
   intro.append(line);
   head.append(intro);
   w.append(head);
+
+  // 上次刷新没读到的内容（例如学校网站连不上）直接写在首页，不只是灵动岛上的角标。
+  if (updateWarnings.length && !S.job.busy) {
+    const groups = groupWarnings(updateWarnings);
+    const retry = Object.assign(btn('重新刷新', 'btn-sm', () => startAction('refresh'), 'refresh'), {disabled: !S.online});
+    const okBtn = btn('知道了', 'btn-quiet btn-sm', dismissUpdateWarnings);
+    const warn = notice('warn', 'alert', `上次刷新有 ${updateWarnings.length} 项没有读取成功，相关作业可能不是最新`,
+      groups.map(g => g.hint ? `${g.reason}：${g.hint}` : g.reason), [retry, okBtn]);
+    warn.classList.add('home-warn');
+    warn.setAttribute('role', 'status');
+    w.append(stg(warn));
+  }
 
   if (!S.loaded) { mount(); art.play(); return; }
   if (!S.records.length) {
@@ -2423,6 +2436,9 @@ function greetingArt(text, animate) {
     let hx = 214, hy = 133;
     try {
       const b = last.getBBox();
+      // 首页还没显示时（窄屏下先在隐藏的主区里画好）量不到字形，包围盒全是 0；
+      // 这时先用默认钩尖，等显示出来再按实际字形重画（见 play）。
+      if (!b.width || !b.height) throw new Error('not laid out');
       // 钩尖位置：最后一个字包围盒的左下方（考虑 -8° 斜切）
       const ratio = chars[chars.length - 1] === '了' ? 0.5 : 0.66;
       const px = b.x + b.width * ratio, py = b.y + b.height * 0.93;
@@ -2441,6 +2457,13 @@ function greetingArt(text, animate) {
   const play = () => {
     if (!svg.isConnected) return;
     build();
+    if (!svg.getBoundingClientRect().width && window.ResizeObserver) {
+      const ro = new ResizeObserver(() => {
+        if (!svg.isConnected) { ro.disconnect(); return; }
+        if (svg.getBoundingClientRect().width) { ro.disconnect(); build(); }
+      });
+      ro.observe(svg);
+    }
     if (!animate) return;
     g.animate([{clipPath: 'inset(0 100% 0 0)'}, {clipPath: 'inset(0 0 0 0)'}], {duration: 900, easing: 'cubic-bezier(.4,0,.3,1)', fill: 'backwards'});
     let t = 720;
@@ -2701,7 +2724,7 @@ function renderDetail(r, draft, keep = false) {
   const col = el('div', 'column' + animCls);
   const live = r.group !== 'history';
 
-  // 头部只留课程和作业标题；截止时间、作答进度在灵动岛里，「管理作业」在底部栏的「⋯」里。
+  // 头部是课程、作业标题和截止时间；倒计时、作答进度在灵动岛和底部栏里，「管理作业」在底部栏的「⋯」里。
   const hero = el('header', 'hero'), top = el('div', 'hero-top'), titles = el('div', 'hero-titles');
   const course = el('div', 'hero-course'), dot = el('i', 'course-dot');
   dot.style.background = courseColor(r.course);
@@ -2717,13 +2740,15 @@ function renderDetail(r, draft, keep = false) {
   hero.append(top);
   const facts = el('div', 'facts'), st = statusInfo(r), d = due(r);
   const fact = (text, tone = '', iconName) => { const f = el('span', 'fact ' + tone); if (iconName) f.append(icon(iconName)); f.append(el('span', '', text)); return f; };
-  // 只放例外情况：提交状态异常、提交备注、题目待读取；历史作业仍显示截止时间。
+  // 截止时间总是显示（灵动岛在窄屏会截断）；其余只放例外情况：提交状态异常、提交备注、题目待读取。
+  // 这里写绝对时间，不写「还剩几小时」：页面不随时间重绘，倒计时交给灵动岛。
   const reviewStatus = r.group === 'review' && reviewReasons(r).includes('status');
   const showStatus = r.group === 'active' ? !!r.local_settings?.completed : r.group === 'review' ? reviewStatus : true;
   if (showStatus) facts.append(fact(r.group === 'review' ? '提交状态待核实' : st.label, st.tone));
   if (r.submission_note) facts.append(fact(r.submission_note, 'warn'));
   const local = r.deadline_source === 'local' && !r.local_settings?.completed ? ' · 自设' : '';
-  if (!live) facts.append(fact(d.text + local, 'muted', 'clock'));
+  const dueTone = !live ? 'muted' : d.tone === 'urgent' ? 'danger' : d.tone === 'soon' || d.tone === 'unknown' ? 'warn' : '';
+  facts.append(fact(d.text + local, dueTone, 'clock'));
   if (live && !r.questions?.length) facts.append(fact('题目待读取', 'warn'));
   // 基础信息：满分、能否补交、重交次数（来自平台的提交规格）
   const cc = r.compliance_card && Object.keys(r.compliance_card).length ? r.compliance_card : null;

@@ -2252,14 +2252,113 @@ def _extract_exam_params(record, catalog=None):
         exam_id = exam_id or str(em.get('exam_id') or '')
         answer_id = answer_id or str(em.get('exam_answer_id') or '')
         cpi = cpi or str(em.get('cpi') or '')
-    if catalog and (not cpi or not host):
+    if catalog and (not cpi or not host or not cid or not clazz):
         cat_match = courses.match_catalog_course(record, catalog)
+        if not cat_match and not (cid or clazz):
+            cat_match = _catalog_course_by_name(record, catalog)
         if cat_match:
             cpi = cpi or str(cat_match.get('cpi') or '')
             host = host or str(cat_match.get('host') or '')
             cid = cid or str(cat_match.get('course_id') or '')
             clazz = clazz or str(cat_match.get('clazz_id') or '')
     return host or 'mooc1.chaoxing.com', cid, clazz, exam_id, answer_id, cpi
+
+
+def _catalog_course_by_name(record, catalog):
+    """The catalog course for a link-less record (notice without a link).
+
+    Accepted only when exactly one class in the catalog has the record's
+    course name; two same-named classes are ambiguous and give None.
+    """
+    name_key = shared.compact_title(record.get('course') or '')
+    if not name_key or not catalog:
+        return None
+    same_name = {
+        (str(c.get('course_id') or ''), str(c.get('clazz_id') or '')): c
+        for c in catalog
+        if isinstance(c, dict)
+        and shared.compact_title(c.get('course_name') or '') == name_key
+        and c.get('course_id') and c.get('clazz_id') and c.get('host')
+    }
+    return next(iter(same_name.values())) if len(same_name) == 1 else None
+
+
+def _claim_linkless_work(context, record, catalog=None):
+    """Find a link-less homework in its course's work list by exact title.
+
+    Returns resolve_empty_work_fallback's result (html page or renwu task),
+    or None when the course or a unique same-title card cannot be found.
+    """
+    if catalog is None:
+        catalog = _stored_catalog()
+    course = courses.match_catalog_course(record, catalog) or _catalog_course_by_name(record, catalog)
+    if not course or not course.get('host'):
+        return {'mode': 'no_course'}
+    cid, clazz, cpi = course.get('course_id'), course.get('clazz_id'), course.get('cpi')
+    claim_url = (f"https://{course['host']}/mooc-ans/mycourse/studentcourse?courseId={cid}&clazzid={clazz}"
+                 + (f'&cpi={cpi}' if cpi else ''))
+    from homework_navigation import resolve_empty_work_fallback
+    return resolve_empty_work_fallback(context, record, claim_url, '', fetch_html,
+                                       asset=asset_downloader(context))
+
+
+def _stored_catalog():
+    """Course catalog of the current account as last saved, or None."""
+    try:
+        with STATE_LOCK:
+            saved = read_json(STATE_FILE, {})
+        cat = saved.get('course_catalog') if isinstance(saved, dict) else None
+        items = cat.get('courses') if isinstance(cat, dict) else None
+        return items if isinstance(items, list) and items else None
+    except Exception:
+        return None
+
+
+def _title_matches(a, b):
+    ka, kb = shared.compact_title(a or ''), shared.compact_title(b or '')
+    return bool(ka and kb) and (ka == kb or (min(len(ka), len(kb)) >= 6 and (ka in kb or kb in ka)))
+
+
+def _find_exam_by_title(context, record, host, prefix, cid, clazz, cpi):
+    """Locate (exam_id, exam_answer_id, list_url) for a record that only has a title.
+
+    Used for exams known only from a notice without a link: look the title up
+    in the course's PC exam list first, then in the phone task list.
+    """
+    title = record.get('title') or ''
+    pc_url = f'https://{host}{prefix}/mooc2/exam/exam-list?clazzid={clazz}&courseid={cid}' + (f'&cpi={cpi}' if cpi else '') + '&ut=s'
+    try:
+        pc_html, _ = fetch_html(context, pc_url)
+    except Exception:
+        pc_html = ''
+    if pc_html:
+        hits = [v for v in _parse_pc_exam_list(pc_html).values() if _title_matches(v.get('title'), title)]
+        if len(hits) == 1:
+            return hits[0]['exam_id'], hits[0].get('exam_answer_id') or '', ''
+    phone_url = f'https://{host}{prefix}/exam/phone/task-list?courseId={cid}&classId={clazz}'
+    try:
+        markup, base = fetch_html(context, phone_url)
+    except Exception:
+        return '', '', ''
+    hits = {}
+    for li in dom.parse(markup).all('li'):
+        raw_link = li.attrs.get('data') or ''
+        if not raw_link:
+            anchor = li.first('a', attr='href')
+            raw_link = anchor.attrs.get('href', '') if anchor else ''
+        if not raw_link:
+            continue
+        li_title = dom.clean_text(li.first('p') or li.first('h3') or li.first('a') or li)
+        if not _title_matches(li_title, title):
+            continue
+        url = html.unescape(urljoin(base, raw_link))
+        q = dom.query_params(url)
+        eid = q.get('examid') or q.get('taskrefid') or ''
+        if eid:
+            hits[eid] = (eid, q.get('examanswerid') or '', url)
+    if len(hits) == 1:
+        return next(iter(hits.values()))
+    return '', '', ''
 
 
 def _exam_prefix(record, host=''):
@@ -2319,11 +2418,26 @@ def _parse_pc_exam_list(markup):
 def read_exam_content(context, record, stats, *, catalog=None):
     """Read exam metadata, essay/writing requirements, deadline, status, and questions without bypassing CAPTCHA."""
     record.pop('readonly', None)
+    if catalog is None:
+        catalog = _stored_catalog()
     host, cid, clazz, exam_id, answer_id, cpi = _extract_exam_params(record, catalog=catalog)
+    prefix = _exam_prefix(record, host)
+    if cid and clazz and not exam_id:
+        # Notice-only exam (no link): find it in the course's exam lists by title.
+        exam_id, found_aid, found_url = _find_exam_by_title(context, record, host, prefix, cid, clazz, cpi)
+        answer_id = answer_id or found_aid
+        if found_url and not record.get('list_url'):
+            record['list_url'] = found_url
+        if exam_id:
+            record['exam_meta'] = {
+                'host': host, 'course_id': cid, 'clazz_id': clazz,
+                'exam_id': exam_id, 'exam_answer_id': answer_id, 'cpi': cpi,
+            }
     if not (cid and clazz and exam_id):
+        if cid and clazz:
+            raise ValueError('在课程考试列表里没找到同名考试，无法读取考试详情')
         raise ValueError('缺少考试标识参数，无法读取考试详情')
     stats['details'] = stats.get('details', 0) + 1
-    prefix = _exam_prefix(record, host)
     task_exam_url = f'https://{host}{prefix}/exam/phone/task-exam?courseId={cid}&classId={clazz}&taskrefId={exam_id}' + (f'&cpi={cpi}' if cpi else '')
     pc_list_url = f'https://{host}{prefix}/mooc2/exam/exam-list?clazzid={clazz}&courseid={cid}' + (f'&cpi={cpi}' if cpi else '') + '&ut=s'
     preferred_task_url = next(
@@ -2550,15 +2664,40 @@ def read_content(context, record, stats):
         read_exam_content(context, record, stats)
         return
     url = record.get('entry_url') or record.get('list_url') or record.get('work_url')
+    claimed = None
     if not url:
-        record['content_status'] = '缺少作答入口，等待通知或课程列表补全'
-        update_field_sources(record)
-        return
-    stats['details'] += 1
+        # Homework known only from a notice without a link: claim it from
+        # the course's work list by exact title.
+        stats['details'] += 1
+        claimed = _claim_linkless_work(context, record)
+        if isinstance(claimed, dict) and claimed.get('mode') == 'renwu_task':
+            _apply_renwu_fallback(record, claimed)
+            update_field_sources(record)
+            return
+        if isinstance(claimed, dict) and claimed.get('mode') == 'no_course':
+            record['content_status'] = '缺少作答入口，无法确定所属课程（课程名不唯一或不在课程列表中）'
+            update_field_sources(record)
+            return
+        if not (isinstance(claimed, dict) and claimed.get('mode') == 'html' and claimed.get('markup')):
+            record['content_status'] = '缺少作答入口，课程作业列表里也没找到同名作业'
+            update_field_sources(record)
+            return
+        url = claimed.get('final') or ''
+        record['entry_url'] = url
+        if not record.get('identities'):
+            record['identities'] = dom.url_identity(url)
+        if claimed.get('card_status') in {'pending', 'submitted'} and record.get('status') in {None, '', 'unknown'}:
+            record['status'] = claimed['card_status']
+    else:
+        stats['details'] += 1
     tried_paths = [{'level': 'L1', 'name': '直连作业入口', 'url': url, 'reason': '已请求'}]
     from homework_navigation import resolve_empty_work_fallback, resolve_work_page
     try:
-        markup, final = resolve_work_page(context, record, fetch_html)
+        if claimed is not None:
+            tried_paths[0] = {'level': 'L3', 'name': '课程作业列表认领', 'url': url, 'reason': '通知无链接，按标题唯一匹配'}
+            markup, final = claimed['markup'], url
+        else:
+            markup, final = resolve_work_page(context, record, fetch_html)
     except ValueError as exc:
         if str(exc) != IDENTITY_MISMATCH:
             raise
@@ -3239,7 +3378,10 @@ def _collect_eligible_records(state, stats, force_key=None):
                             entry_upgrade=entry_upgrade):
             stats['cache_hits'] += 1
             continue
-        if not record.get('entry_url') and not record.get('list_url') and not record.get('work_url'):
+        if (not record.get('entry_url') and not record.get('list_url') and not record.get('work_url')
+                and (record.get('source_kind') == lab.SOURCE_KIND or not record.get('title'))):
+            # Exams and homework known only from a notice have no link;
+            # read_content finds them in the course's exam or work list by title.
             continue
         eligible.append((key, record, identity_probe))
     return eligible
