@@ -43,6 +43,7 @@ import json
 import os
 import re
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,7 @@ __all__ = [
     'compact_title',
     'iso_timestamp',
     'read_json_file',
+    'replace_file',
     'write_json_file',
 ]
 
@@ -160,6 +162,25 @@ def read_json_file(path: str | Path, fallback: Any, *,
         return fallback
 
 
+# Windows 上目标文件正被别的线程、进程或杀毒软件打开时，替换会报 WinError 5/32。
+# 这种占用通常只有几毫秒到几百毫秒，合计最多等约 1.6 秒。
+_REPLACE_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.4, 0.8)
+
+
+def replace_file(temporary: Path, target: Path) -> None:
+    """用 ``temporary`` 整体替换 ``target``；目标被短暂占用时等一会儿再试。
+
+    只重试 ``PermissionError``，重试用完仍失败则原样抛出；其它异常立即抛出。
+    """
+    for delay in _REPLACE_DELAYS:
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    temporary.replace(target)
+
+
 def write_json_file(path: str | Path, value: Any, *, indent: int | None = 2,
                     ensure_ascii: bool = False) -> Path:
     """把值序列化为 JSON 并原子落盘（先写同目录临时文件，再整体替换）。
@@ -174,7 +195,7 @@ def write_json_file(path: str | Path, value: Any, *, indent: int | None = 2,
         目标文件路径（``Path``）。
 
     异常行为：``TypeError``（不可序列化，未传 ``default``）、``OSError``（写入失败、
-    父目录缺失）原样抛出。不追加结尾换行。若写入或替换失败，会尽力清理残留的临时文件。
+    父目录缺失）原样抛出，其中目标被短暂占用会先由 ``replace_file`` 重试。不追加结尾换行。若写入或替换失败，会尽力清理残留的临时文件。
 
     注意：临时文件名为 ``path.name + f'.{os.getpid()}.{threading.get_ident()}.tmp'``，
     与 ``homework_engine.write_json`` 的既有命名逐字符一致；缩进与 ``ensure_ascii``
@@ -186,7 +207,7 @@ def write_json_file(path: str | Path, value: Any, *, indent: int | None = 2,
     temporary = target.with_name(target.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
     try:
         temporary.write_text(payload, encoding='utf-8')
-        temporary.replace(target)
+        replace_file(temporary, target)
     except Exception:
         temporary.unlink(missing_ok=True)
         raise

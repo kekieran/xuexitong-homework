@@ -17,6 +17,7 @@ import homework_engine as backend
 import homework_auth
 import homework_accounts
 import homework_docs
+import homework_material
 import homework_workspace as workspace
 import homework_retention as retention
 import homework_ai
@@ -587,7 +588,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "HomeworkLocal/2"
     def log_message(self, fmt, *args):
         pass
-    def send(self, status, data, content_type="application/json; charset=utf-8", headers=None):
+    def send(self, status, data, content_type="application/json; charset=utf-8", headers=None, csp=None):
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -596,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", csp or "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -660,6 +661,23 @@ class Handler(BaseHTTPRequestHandler):
                 path = attachment_path(match)
                 name = urllib.parse.quote(match.get("name", "answer"), safe="")
                 self.send(200, path.read_bytes(), "application/octet-stream", {"Content-Disposition": f"attachment; filename*=UTF-8''{name}"})
+            elif url.path == "/api/material":
+                record = assignment(canonical_key(query.get("key", [""])[0]))
+                object_id, mode = query.get("id", [""])[0], query.get("mode", [""])[0]
+                homework_material.find_attachment(record, object_id)
+                context = backend.http_pool.shared_fast_context(backend.DATA_DIR / 'browser_session.json')
+                if context is None:
+                    raise ValueError("请先登录，再查看附件")
+                if mode == "info":
+                    self.send(200, homework_material.info(context, record, object_id))
+                    return
+                preview = mode == "preview"
+                body, mime, name = homework_material.read(context, record, object_id, preview=preview,
+                                                          scope=str(backend.DATA_DIR))
+                disposition = "inline" if preview else "attachment"
+                self.send(200, body, mime, {"Content-Disposition": f"{disposition}; filename*=UTF-8''{urllib.parse.quote(name, safe='')}"},
+                          # Only the assistant's own page may frame a preview.
+                          csp="frame-ancestors 'self'" if mime == "application/pdf" else "default-src 'none'; frame-ancestors 'self'")
             elif url.path == "/api/doc":
                 doc_id = query.get("id", [""])[0]
                 docs_dir = Path(backend.CONTENT_DIR) / "docs"

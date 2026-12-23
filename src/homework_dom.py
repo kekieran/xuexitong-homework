@@ -1,11 +1,12 @@
 """Read-only HTML parsing and safe, structured homework content (standard library)."""
 from __future__ import annotations
+import base64
 import hashlib
 import html
 import re
 import json
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit, parse_qs
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import homework_school as school
 import homework_shared as shared
@@ -98,6 +99,8 @@ def platform_page_url(url):
         path = (urlsplit(url).path or '/').lower()
     except ValueError:
         return False
+    if '/ueditorupload/' in path:  # the platform's viewer for one attached file
+        return False
     return path.startswith(PAGE_PATH_HEADS) or '/work/' in path
 
 
@@ -168,10 +171,50 @@ def _wraps_blocks(node):
 def _wraps_blocks_any(node):
     return any(isinstance(c, Node) and (c.tag in _BLOCK_CONTENT or _wraps_blocks_any(c)) for c in node.children)
 
+def _attachment_link(node, base_url):
+    """Link for the platform's attachment frame, or None for any other iframe.
+
+    The frame's src is an empty shell. The file is described by the frame's
+    name (base64 of URL-encoded JSON, which the shell reads itself) and
+    repeated in plain attributes.
+    """
+    src = node.attrs.get('src') or ''
+    if 'attachment/insertCloud' not in src and node.attrs.get('module') != 'insertAttach':
+        return None
+    try:
+        info = json.loads(unquote(base64.b64decode(node.attrs.get('name') or '').decode('ascii')))
+    except ValueError:
+        info = {}
+    if not isinstance(info, dict):
+        info = {}
+    object_id = str(info.get('objectid') or node.attrs.get('objectid') or '')
+    name = str(info.get('name') or node.attrs.get('filename') or '').strip() or '题目附件'
+    link = str(info.get('url') or '')
+    extra = ''
+    if str(info.get('type') or '') not in {'url', 'note', 'zt', 'periodical'} and re.fullmatch(r'[A-Za-z0-9]{8,64}', object_id):
+        link = urljoin(base_url, f'/mooc-ans/ueditorupload/read?objectId={object_id}&fileOriName={quote(name, safe="")}')
+        extra = f' data-attach-id="{object_id}"'
+    if not link.startswith(('https://', 'http://')):
+        return f'<span>{html.escape(name)}（请在学习通原网页查看）</span>'
+    return f'<a href="{html.escape(link, quote=True)}"{extra} target="_blank" rel="noopener noreferrer">{html.escape(name)}</a>'
+
+
+def attachment_view_only_path(markup):
+    """The page's view-only viewer path when downloads are not allowed, else ''."""
+    found = re.search(r'ATTACH__NO_DOWNLOAD_PATH\s*=\s*["\']([^"\']+)', markup or '')
+    if not found:
+        return ''
+    allow = next((n for n in parse(markup).all('input') if n.attrs.get('id') == 'allowDownloadAttachment'), None)
+    return found.group(1) if allow is None or (allow.attrs.get('value') or '0') == '0' else ''
+
+
 def safe_html(node, base_url='', asset=None):
     if isinstance(node, str):
         return html.escape(node)
     if node.tag == 'iframe':
+        attachment = _attachment_link(node, base_url)
+        if attachment is not None:
+            return attachment
         src = urljoin(base_url, node.attrs.get('src') or '')
         if src.startswith(('https://', 'http://')):
             return f'<a href="{html.escape(src, quote=True)}" target="_blank" rel="noopener noreferrer">打开题目中的附件或媒体</a>'

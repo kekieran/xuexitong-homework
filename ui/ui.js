@@ -135,6 +135,7 @@ const ICONS = {
   back: '<path d="M15 18l-6-6 6-6"/>',
   chevron: '<path d="M9 18l6-6-6-6"/>',
   external: '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  download: '<path d="M12 4v11"/><path d="M7 10.5l5 5 5-5"/><path d="M5 20h14"/>',
   clip: '<path d="M21 11.5l-8.5 8.5a5 5 0 0 1-7-7L14 4.5a3.5 3.5 0 0 1 5 5L10.5 18a2 2 0 0 1-3-3l7.5-7.5"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   skip: '<path d="M6 6.5v11l8-5.5-8-5.5z"/><path d="M18 6.5v11"/>',
@@ -292,6 +293,86 @@ function externalLink(href, label, cls = 'link-chip') {
   a.append(icon('external'), el('span', '', label));
   return a;
 }
+// 题目附件：打开作业时向学习通现取，直接在页面里显示，并可下载原文件。
+function materialCard(r, a) {
+  const url = mode => '/api/material?' + new URLSearchParams({key: r.key, id: a.object_id, mode});
+  const card = el('section', 'material'), head = el('div', 'material-head'), title = el('div', 'material-title');
+  const name = el('strong', '', a.name || '题目附件'), meta = el('span', 'muted', '正在读取…');
+  const actions = el('div', 'material-actions'), view = el('div', 'material-view');
+  card.dataset.material = a.object_id;
+  card.setAttribute('aria-label', '附件：' + name.textContent);
+  title.append(name, meta);
+  head.append(title, actions);
+  card.append(head, view);
+  const platform = externalLink(a.url, '在学习通打开');
+  const load = async () => {
+    actions.replaceChildren(platform);
+    view.replaceChildren();
+    view.hidden = true;
+    meta.textContent = '正在读取…';
+    let info;
+    try {
+      info = await api(url('info'));
+    } catch (e) {
+      meta.textContent = '附件暂时读不到：' + e.message;
+      const retry = btn('重试', 'btn-sm btn-quiet');
+      retry.onclick = load;
+      actions.prepend(retry);
+      return;
+    }
+    const hint = !info.download ? '请在学习通查看' : !info.preview ? '这种文件不能直接预览，请下载查看' : '';
+    meta.textContent = [info.size ? formatSize(info.size) : '', info.pages ? info.pages + ' 页' : '', hint].filter(Boolean).join(' · ');
+    if (info.download) {
+      const save = el('a', 'btn btn-sm btn-primary');
+      save.href = url('download');
+      save.download = info.name || '';
+      save.append(icon('download'), el('span', '', '下载'));
+      actions.prepend(save);
+    }
+    if (!info.preview) return;
+    const toggle = btn('收起预览', 'btn-sm btn-quiet');
+    toggle.setAttribute('aria-expanded', 'true');
+    toggle.onclick = () => {
+      view.hidden = !view.hidden;
+      toggle.querySelector('span').textContent = view.hidden ? '展开预览' : '收起预览';
+      toggle.setAttribute('aria-expanded', String(!view.hidden));
+    };
+    actions.prepend(toggle);
+    const media = el(info.preview === 'image' ? 'img' : 'iframe', info.preview === 'image' ? 'material-image' : 'material-frame');
+    media.loading = 'lazy';
+    if (info.preview === 'image') media.alt = info.name; else media.title = info.name;
+    // 浏览器自带的 PDF 阅读器：收起缩略图栏，按宽度铺满。
+    media.src = url('preview') + (info.preview === 'pdf' ? '#navpanes=0&view=FitH' : '');
+    view.append(media);
+    view.hidden = false;
+  };
+  load();
+  return card;
+}
+// 题干里的附件链接换成题干末尾的文件卡片，文件名不重复出现。
+function takeStemMaterials(body, r) {
+  const cards = new Map();
+  for (const link of body.querySelectorAll('a[data-attach-id]')) {
+    const id = link.dataset.attachId, item = (r?.attachments || []).find(a => a.object_id === id);
+    if (!item) continue;
+    if (!cards.has(id)) cards.set(id, materialCard(r, item));
+    let box = link;
+    while (box.parentElement !== body && box.parentElement.textContent.trim() === link.textContent.trim()
+      && !box.parentElement.querySelector('img,audio,video,math,svg,table')) box = box.parentElement;
+    // 夹在句子里的文件名保留成普通文字，免得句子缺一块。
+    const inSentence = box === link && link.parentElement.textContent.trim() !== link.textContent.trim();
+    if (inSentence) link.replaceWith(link.textContent); else box.remove();
+  }
+  return [...cards.values()];
+}
+// 选项里的附件名：跳到下方已经展开的预览。
+document.addEventListener('click', e => {
+  const link = e.target.closest?.('a[data-attach-id]');
+  const card = link && [...document.querySelectorAll('.material')].find(x => x.dataset.material === link.dataset.attachId);
+  if (!card) return;
+  e.preventDefault();
+  card.scrollIntoView({behavior: 'smooth', block: 'start'});
+});
 // Long one-line messages read better as a short headline plus a detail line.
 function splitMessage(text) {
   let m = text.match(/^(.{2,30}?)[：:]\s*(\S[\s\S]*)$/) || text.match(/^(.{2,}?)\s·\s(.+)$/) || text.match(/^([^。]{4,}?)。(\S[\s\S]*)$/);
@@ -621,7 +702,7 @@ function mediaFallback(kind, src) {
 // The platform editor wraps the assignment title in a link back to its own work
 // page. Those navigation links are not attachments and must not be clickable
 // inside the question text; file links on the platform CDN stay untouched.
-const PLATFORM_PAGE = /^https?:\/\/[^/]+\/(?:mooc-ans|work|course|mycourse|exam|notice|task-list|getallwork)\//i;
+const PLATFORM_PAGE = /^https?:\/\/[^/]+\/(?!mooc-ans\/ueditorupload\/)(?:mooc-ans|work|course|mycourse|exam|notice|task-list|getallwork)\//i;
 function renderRich(node, html, text) {
   node.classList.add('rich');
   if (!html) {
@@ -2745,12 +2826,17 @@ function renderDetail(r, draft, keep = false) {
     legacy.append(input);
     col.append(legacy);
   }
-  const links = (r.attachments || []).filter(a => /^https?:\/\//i.test(a.url || '') && !PLATFORM_PAGE.test(a.url));
+  // 题干里的附件显示在各题题干末尾（见 takeStemMaterials），这里只列其余的。
+  const inStem = a => a.object_id && (r.questions || []).some(q => q.html?.includes(`data-attach-id="${a.object_id}"`));
+  const links = (r.attachments || []).filter(a => /^https?:\/\//i.test(a.url || '') && (a.object_id ? !inStem(a) : !PLATFORM_PAGE.test(a.url)));
   if (!hasFormSheet && links.length) {
     const n = notice('soft', 'clip', '题目附件');
     const box = el('div', 'links');
-    for (const a of links) box.append(externalLink(a.url, a.name || a.title || '查看附件'));
-    n.querySelector('.notice-body').append(box);
+    for (const a of links) {
+      if (a.object_id) n.querySelector('.notice-body').append(materialCard(r, a));
+      else box.append(externalLink(a.url, a.name || a.title || '查看附件'));
+    }
+    if (box.childElementCount) n.querySelector('.notice-body').append(box);
     col.append(n);
   }
   for (const [label, files] of (hasFormSheet ? [['教师批阅文件', r.review_attachments]] : [['网页已上传文件', r.online_attachments], ['教师批阅文件', r.review_attachments]])) {
@@ -3003,7 +3089,7 @@ function staleNotice(parent, q, draft, text) {
   paint();
   return paint;
 }
-function questionCard(q, index, draft, key) {
+function questionCard(q, index, draft, key, r) {
   const art = el('article', 'question');
   art.id = 'q-' + q.id;
   const head = el('div', 'q-head'), state = el('span', 'q-state');
@@ -3014,7 +3100,7 @@ function questionCard(q, index, draft, key) {
   renderRich(body, q.html, q.text);
   removeRepeatedQuestionNumber(body, index + 1);
   if (!q.html && !q.text) body.append(el('span', '', '（这道题的题干暂未读取）'));
-  art.append(body);
+  art.append(body, ...takeStemMaterials(body, r));
 
   const paintStale = staleNotice(art, q, draft, STALE_ANSWER_TEXT);
   const saved = draft.answers[q.id];

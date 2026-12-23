@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from playwright.sync_api import sync_playwright
 import homework_courses as courses
@@ -49,6 +50,9 @@ BACKGROUND_CONTEXTS = {}
 PROGRESS = lambda message: None
 CONTENT_VERSION = 2
 ERROR_BACKOFF = timedelta(minutes=30)   # a failed read is not retried before this
+# Which build of the program is running (taken at import, so editing a file
+# later does not change it). A failure left by another build may be fixed now.
+CODE_STAMP = str(max(p.stat().st_mtime_ns for p in Path(__file__).resolve().parent.glob('*.py')))
 METADATA_MAX_AGE = timedelta(hours=6)   # cached deadline/status is refreshed after this
 ACTIVE_LOOKBACK_DAYS = 75
 HISTORY_FOLD_DAYS = 45
@@ -213,6 +217,19 @@ def load_state():
 def save_state(state):
     state['version'] = 2
     write_json(STATE_FILE, state)
+
+
+def checkpoint_state(state):
+    """Save mid-sync progress; a failed save must never abort the sync.
+
+    The records stay in memory and _save_after_sync writes them at the end,
+    where a persistent disk problem is still reported.
+    """
+    try:
+        save_state(state)
+    except OSError as exc:
+        log(f'中途保存进度失败，继续读取：{safe_error(exc)}')
+
 
 def resolve_alias(aliases, key):
     """Follow a record-alias chain to its final key.
@@ -2192,6 +2209,8 @@ def _cache_record_docs(context, attachments):
     docs_dir = CONTENT_DIR / 'docs'
     cached_list = []
     for att in attachments[:5]:
+        if att.get('object_id'):
+            continue  # its url is a viewer page; homework_material reads the file when opened
         url = att.get('url') or ''
         name = att.get('name') or urlsplit(url).path.rsplit('/', 1)[-1] or 'attachment'
         ext = Path(name).suffix.lower() or Path(urlsplit(url).path).suffix.lower()
@@ -2675,12 +2694,17 @@ def read_content(context, record, stats):
     # Keep that snapshot, but display only links inside verified question content.
     record.setdefault('legacy_attachments', record.get('attachments') or [])
     attachments = {}
+    view_only = dom.attachment_view_only_path(markup)
     for question in questions:
         for fragment in [question.get('html', ''), *[option.get('html', '') for option in question.get('options', [])]]:
             for anchor in dom.parse(fragment).all('a'):
                 href = anchor.attrs.get('href') or ''
                 if href.startswith(('https://', 'http://')) and not dom.platform_page_url(href):
-                    attachments.setdefault(href, {'name': dom.clean_text(anchor) or '题目附件', 'url': href})
+                    item = attachments.setdefault(href, {'name': dom.clean_text(anchor) or '题目附件', 'url': href})
+                    if anchor.attrs.get('data-attach-id'):
+                        item['object_id'] = anchor.attrs['data-attach-id']
+                        if view_only:
+                            item.update(no_download=True, url=href.replace('/ueditorupload/read', view_only))
     record['attachments'] = list(attachments.values())
     cached_docs = _cache_record_docs(context, record['attachments'])
     if cached_docs:
@@ -2734,6 +2758,11 @@ def _is_transient_network_error(err_text) -> bool:
         s,
         re.I,
     ))
+
+
+def _stamp_attempt(record):
+    record['content_attempted_at'] = now_iso()
+    record['content_attempted_by'] = CODE_STAMP
 
 
 def skipped_by_cache(record, *, force_key, valid, due, attempted, identity_probe, entry_upgrade):
@@ -3074,7 +3103,7 @@ def _run_single_refresh_pass(context, state, stats, force_key, verified_sites):
             course_stats = {'notice_pages': 0, 'course_lists': 0, 'details': 0, 'cache_hits': 0, 'warnings': []}
             read_stats = {'details': 0, 'warnings': []}
             rec_copy = copy.deepcopy(selected)
-            rec_copy['content_attempted_at'] = now_iso()
+            _stamp_attempt(rec_copy)
 
             def _do_course():
                 try:
@@ -3180,11 +3209,18 @@ def _collect_eligible_records(state, stats, force_key=None):
         valid = record.get('content_version') == CONTENT_VERSION and bool(record.get('questions'))
         checked = parse_datetime(record.get('content_last_read') or record.get('metadata_checked_at'))
         due = record.get('metadata_needs_check') or not checked or datetime.now() - checked > METADATA_MAX_AGE or needs_overdue_probe
-        if not force_key and repeated_failure_backoff(record):
+        # Nothing to show, and the last try was made by another build of the
+        # program: its failure says nothing about this one, so read it now.
+        other_build = not valid and record.get('content_attempted_by') != CODE_STAMP
+        if other_build:
+            attempted = None
+        if not force_key and not other_build and repeated_failure_backoff(record):
             # The same deterministic failure twice in a row: retry daily,
             # not on every pass (its error stays visible on the record).
             stats['cache_hits'] += 1
             continue
+        if any('/attachment/insertCloud' in str(a.get('url') or '') for a in record.get('attachments') or []):
+            due = True  # stored by an older build as a link to an empty shell page
         if (record.get('content_error') == IDENTITY_MISMATCH
                 and not record.get('alias_retry_done')):
             record['alias_retry_done'] = True
@@ -3264,8 +3300,11 @@ def _read_records_now(context, state, stats, eligible, verified_sites):
         work_copies = []
         for key, record, identity_probe in eligible:
             log(f'正在核对：{record.get("course")} / {record.get("title")}')
-            record['content_attempted_at'] = now_iso()
-            work_copies.append((key, copy.deepcopy(record), identity_probe))
+            # Stamp the copy only: a record that never gets a result (sync
+            # interrupted) must not sit out ERROR_BACKOFF as if it had failed.
+            rec_copy = copy.deepcopy(record)
+            _stamp_attempt(rec_copy)
+            work_copies.append((key, rec_copy, identity_probe))
 
         def _read_one(item):
             key, rec_copy, id_probe = item
@@ -3298,7 +3337,7 @@ def _read_records_now(context, state, stats, eligible, verified_sites):
                             if r_probe:
                                 rec_ref['identity_probe_done'] = True
                             rec_ref.pop('content_error', None)
-                    save_state(state)
+                    checkpoint_state(state)
 
         if retry_items:
             time.sleep(1.0)
@@ -3322,8 +3361,10 @@ def _read_records_now(context, state, stats, eligible, verified_sites):
                     record['identity_probe_done'] = True
                 record.pop('content_error', None)
             else:
+                for field in ('content_attempted_at', 'content_attempted_by'):
+                    record[field] = updated.get(field)
                 _handle_read_error(state, record, key, err, verified_sites, stats)
-        save_state(state)
+        checkpoint_state(state)
         reconcile_aliases(state)
         upgraded = set()
         for key, _, _ in eligible:
@@ -3344,7 +3385,7 @@ def _read_records_now(context, state, stats, eligible, verified_sites):
             if key not in state['assignments']:
                 continue
             log(f'正在核对：{record.get("course")} / {record.get("title")}')
-            record['content_attempted_at'] = now_iso()
+            _stamp_attempt(record)
             try:
                 read_content(context, record, stats)
                 if identity_probe:
@@ -3464,7 +3505,7 @@ def _save_after_sync(state):
         pass
     latest = LATEST_FILE.with_name(LATEST_FILE.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
     latest.write_text(render_summary(active_pending(state)) + '\n', encoding='utf-8')
-    latest.replace(LATEST_FILE)
+    shared.replace_file(latest, LATEST_FILE)
 
 
 def render_summary(items):
