@@ -2231,6 +2231,58 @@ def _cache_record_docs(context, attachments):
     return cached_list
 
 
+def _clean_exam_answer_id(value) -> str:
+    """Return a valid positive exam answer ID string, or '' for '0'/empty/invalid."""
+    s = str(value or '').strip()
+    if not s or s.lower() in {'0', 'null', 'none', 'undefined', 'nan'}:
+        return ''
+    if s.isdigit() and int(s) <= 0:
+        return ''
+    return s
+
+
+def _extract_exam_answer_id_from_html(markup, root=None) -> str:
+    """Extract the first valid positive examAnswerId/answerId/testUserRelationId from HTML."""
+    if not markup:
+        return ''
+    if root is None:
+        root = dom.parse(markup)
+    lower_fields = {str(k).lower(): str(v or '').strip() for k, v in dom.fields(root).items() if k}
+    for key in ('examanswerid', 'answerid', 'testuserrelationid', 'id'):
+        cleaned = _clean_exam_answer_id(lower_fields.get(key))
+        if cleaned:
+            return cleaned
+    for m in re.finditer(r'(?:examAnswerId|testUserRelationId|answerId)[\'"]?\s*[=:]\s*[\'"]?(\d+)', markup, re.I):
+        cleaned = _clean_exam_answer_id(m.group(1))
+        if cleaned:
+            return cleaned
+    return ''
+
+
+def _extract_exam_question_link_ids(markup, root=None) -> list[str]:
+    """Extract ordered, deduplicated questionLinkIds from .maskSheetUl (fallback: li[data])."""
+    if not markup:
+        return []
+    if root is None:
+        root = dom.parse(markup)
+    out = []
+    seen = set()
+    for ul in root.all('ul', cls='maskSheetUl'):
+        for li in ul.all('li'):
+            raw = _clean_exam_answer_id(li.attrs.get('data'))
+            if raw and raw.isdigit() and raw not in seen:
+                seen.add(raw)
+                out.append(raw)
+    if out:
+        return out
+    for m in re.finditer(r'<li[^>]*\bdata=["\'](\d+)["\']', markup):
+        raw = _clean_exam_answer_id(m.group(1))
+        if raw and raw not in seen:
+            seen.add(raw)
+            out.append(raw)
+    return out
+
+
 def _extract_exam_params(record, catalog=None):
     """Extract (host, course_id, clazz_id, exam_id, exam_answer_id, cpi) for an exam record."""
     host = ''
@@ -2243,14 +2295,17 @@ def _extract_exam_params(record, catalog=None):
         cid = cid or q.get('courseid') or ''
         clazz = clazz or q.get('classid') or q.get('clazzid') or ''
         exam_id = exam_id or q.get('examid') or q.get('taskrefid') or ''
-        answer_id = answer_id or q.get('examanswerid') or q.get('id') or ''
+        if not answer_id:
+            answer_id = _clean_exam_answer_id(q.get('examanswerid'))
+            if not answer_id and any(tok in (p.path or '').lower() for tok in ('/exam', 'examnotes', 'reversiontest')):
+                answer_id = _clean_exam_answer_id(q.get('id'))
         cpi = cpi or q.get('cpi') or q.get('personid') or ''
     if isinstance(record.get('exam_meta'), dict):
         em = record['exam_meta']
         cid = cid or str(em.get('course_id') or '')
         clazz = clazz or str(em.get('clazz_id') or '')
         exam_id = exam_id or str(em.get('exam_id') or '')
-        answer_id = answer_id or str(em.get('exam_answer_id') or '')
+        answer_id = answer_id or _clean_exam_answer_id(em.get('exam_answer_id'))
         cpi = cpi or str(em.get('cpi') or '')
     if catalog and (not cpi or not host or not cid or not clazz):
         cat_match = courses.match_catalog_course(record, catalog)
@@ -2334,7 +2389,7 @@ def _find_exam_by_title(context, record, host, prefix, cid, clazz, cpi):
     if pc_html:
         hits = [v for v in _parse_pc_exam_list(pc_html).values() if _title_matches(v.get('title'), title)]
         if len(hits) == 1:
-            return hits[0]['exam_id'], hits[0].get('exam_answer_id') or '', ''
+            return hits[0]['exam_id'], _clean_exam_answer_id(hits[0].get('exam_answer_id')), ''
     phone_url = f'https://{host}{prefix}/exam/phone/task-list?courseId={cid}&classId={clazz}'
     try:
         markup, base = fetch_html(context, phone_url)
@@ -2355,7 +2410,7 @@ def _find_exam_by_title(context, record, host, prefix, cid, clazz, cpi):
         q = dom.query_params(url)
         eid = q.get('examid') or q.get('taskrefid') or ''
         if eid:
-            hits[eid] = (eid, q.get('examanswerid') or '', url)
+            hits[eid] = (eid, _clean_exam_answer_id(q.get('examanswerid')), url)
     if len(hits) == 1:
         return next(iter(hits.values()))
     return '', '', ''
@@ -2375,19 +2430,19 @@ def _parse_pc_exam_list(markup):
     """Extract goTest and viewExamAnswer entries {exam_id: {exam_answer_id, deadline, status, title}} from PC exam-list."""
     out = {}
     root = dom.parse(markup)
-    for node in root.all('div', attr='onclick'):
+    for node in [n for n in root.all(attr='onclick') if n.tag in {'div', 'li', 'a'}]:
         oc = node.attrs.get('onclick') or ''
         title_node = node.first('p', cls='overHidden2') or node.first('p')
         title = dom.clean_text(title_node) if title_node else ''
         txt = dom.clean_text(node)
         st = dom.explicit_status(txt)
         m = re.search(
-            r"goTest\(\s*['\"]?(\d+)['\"]?\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*['\"]([^'\"]*)['\"]",
+            r"goTest\(\s*['\"]?(\d+)['\"]?\s*,\s*['\"]?(\d+)['\"]?\s*,\s*['\"]?(\d+)['\"]?\s*,\s*['\"]([^'\"]*)['\"]",
             oc,
         )
         if m:
             eid = m.group(2)
-            aid = m.group(3)
+            aid = _clean_exam_answer_id(m.group(3))
             end_raw = m.group(4).strip()
             out[eid] = {
                 'course_id': m.group(1),
@@ -2404,7 +2459,7 @@ def _parse_pc_exam_list(markup):
         )
         if m_view:
             eid = m_view.group(1)
-            aid = m_view.group(2)
+            aid = _clean_exam_answer_id(m_view.group(2))
             out[eid] = {
                 'exam_id': eid,
                 'exam_answer_id': aid,
@@ -2421,11 +2476,12 @@ def read_exam_content(context, record, stats, *, catalog=None):
     if catalog is None:
         catalog = _stored_catalog()
     host, cid, clazz, exam_id, answer_id, cpi = _extract_exam_params(record, catalog=catalog)
+    answer_id = _clean_exam_answer_id(answer_id)
     prefix = _exam_prefix(record, host)
     if cid and clazz and not exam_id:
         # Notice-only exam (no link): find it in the course's exam lists by title.
         exam_id, found_aid, found_url = _find_exam_by_title(context, record, host, prefix, cid, clazz, cpi)
-        answer_id = answer_id or found_aid
+        answer_id = answer_id or _clean_exam_answer_id(found_aid)
         if found_url and not record.get('list_url'):
             record['list_url'] = found_url
         if exam_id:
@@ -2440,10 +2496,20 @@ def read_exam_content(context, record, stats, *, catalog=None):
     stats['details'] = stats.get('details', 0) + 1
     task_exam_url = f'https://{host}{prefix}/exam/phone/task-exam?courseId={cid}&classId={clazz}&taskrefId={exam_id}' + (f'&cpi={cpi}' if cpi else '')
     pc_list_url = f'https://{host}{prefix}/mooc2/exam/exam-list?clazzid={clazz}&courseid={cid}' + (f'&cpi={cpi}' if cpi else '') + '&ut=s'
+    notes_url = f'https://{host}{prefix}/exam/test/examcode/examnotes?courseId={cid}&classId={clazz}&examId={exam_id}' + (f'&cpi={cpi}' if cpi else '')
     preferred_task_url = next(
         (u for u in dom.record_urls(record) if '/task-exam' in u.lower()),
         record.get('list_url') or record.get('entry_url') or task_exam_url,
     )
+
+    def _look_url(aid, qlid=None):
+        base = (
+            f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}'
+            f'&examId={exam_id}&examAnswerId={aid}&isDetail=true'
+        )
+        if qlid:
+            base += f'&questionLinkId={qlid}'
+        return base + '&times=0&newVersion=1&selfAnswerId=0' + (f'&cpi={cpi}' if cpi else '')
 
     def _try_fetch(u):
         try:
@@ -2452,11 +2518,7 @@ def read_exam_content(context, record, stats, *, catalog=None):
             return '', u
 
     pre_aid = answer_id
-    pre_look_url = (
-        f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}'
-        f'&examId={exam_id}&examAnswerId={pre_aid}&isDetail=true&times=0&newVersion=1&selfAnswerId=0'
-        + (f'&cpi={cpi}' if cpi else '')
-    ) if pre_aid else ''
+    pre_look_url = _look_url(pre_aid) if pre_aid else ''
     f_pre_look = None
 
     if http_pool.supports_concurrency(context):
@@ -2473,21 +2535,19 @@ def read_exam_content(context, record, stats, *, catalog=None):
 
     pc_items = _parse_pc_exam_list(pc_html) if pc_html else {}
     pc_info = pc_items.get(exam_id) or {}
-    if pc_info.get('exam_answer_id') and not answer_id:
-        answer_id = pc_info['exam_answer_id']
+    pc_aid = _clean_exam_answer_id(pc_info.get('exam_answer_id'))
     if pc_info.get('title') and not record.get('title'):
         record['title'] = pc_info['title']
 
-    # Check task-exam / look page for answerId, deadline, notes, and status
-    if task_html:
-        if not answer_id:
-            f_inputs = dom.fields(dom.parse(task_html))
-            answer_id = str(f_inputs.get('examanswerid') or f_inputs.get('answerid') or f_inputs.get('id') or '').strip()
-        if not answer_id:
-            m_aid = re.search(r'examAnswerId\s*[=:]\s*[\'"]?(\d+)', task_html)
-            if m_aid:
-                answer_id = m_aid.group(1)
-        clean_task = dom.clean_text(dom.parse(task_html))
+    task_root = dom.parse(task_html) if task_html else None
+    task_aid = _extract_exam_answer_id_from_html(task_html, root=task_root) if task_html else ''
+    fresh_aid = task_aid or pc_aid
+    if fresh_aid:
+        answer_id = fresh_aid
+
+    # Check task-exam / look page for deadline, notes, and status
+    if task_html and task_root is not None:
+        clean_task = dom.clean_text(task_root)
         start, dl = time_fields(clean_task, record.get('start'))
         if start:
             record['start'] = start
@@ -2525,50 +2585,72 @@ def read_exam_content(context, record, stats, *, catalog=None):
     record['metadata_checked_at'] = now_iso()
 
     if not answer_id:
-        # Fallback: try phone/look without answerId or examnotes
-        notes_url = f'https://{host}{prefix}/exam/test/examcode/examnotes?courseId={cid}&classId={clazz}&examId={exam_id}' + (f'&cpi={cpi}' if cpi else '')
+        # Fallback: try examnotes to obtain the real testUserRelationId/answerId
         nh, _ = _try_fetch(notes_url)
-        if nh:
-            fi = dom.fields(dom.parse(nh))
-            answer_id = str(fi.get('answerid') or fi.get('examanswerid') or '').strip()
+        answer_id = _extract_exam_answer_id_from_html(nh)
 
     questions = []
     final_detail_url = task_final
+    det_html = ''
+    det_final = task_final
+    extra_qids = []
     if answer_id:
-        look_url = (
-            f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}'
-            f'&examId={exam_id}&examAnswerId={answer_id}&isDetail=true&times=0&newVersion=1&selfAnswerId=0'
-            + (f'&cpi={cpi}' if cpi else '')
-        )
         if f_pre_look is not None and answer_id == pre_aid:
             det_html, det_final = f_pre_look.result()
         else:
-            det_html, det_final = _try_fetch(look_url)
+            det_html, det_final = _try_fetch(_look_url(answer_id))
+        download = asset_downloader(context)
         if det_html and not dom.is_login(det_html, det_final):
             final_detail_url = det_final
-            download = asset_downloader(context)
             questions = dom.parse_questions(det_html, det_final, download)
-            # If exam has multiple questions in .maskSheetUl, fetch remaining ones concurrently
-            extra_qids = re.findall(r'<li[^>]*\bdata=["\'](\d+)["\']', det_html)
-            if len(extra_qids) > len(questions):
-                seen_qids = {q['id'] for q in questions}
-                extra_urls = [
-                    f'https://{host}{prefix}/exam/phone/look-detail?courseId={cid}&classId={clazz}&examId={exam_id}&examAnswerId={answer_id}&isDetail=true&questionLinkId={qlid}&times=0&newVersion=1&selfAnswerId=0'
-                    + (f'&cpi={cpi}' if cpi else '')
-                    for qlid in extra_qids[:40]
-                ]
+        # If cached answer_id returned no questions (e.g. reset/retest), probe examnotes once for a newer ID.
+        if not questions and not fresh_aid:
+            nh, _ = _try_fetch(notes_url)
+            alt_aid = _extract_exam_answer_id_from_html(nh)
+            if alt_aid and alt_aid != answer_id:
+                answer_id = alt_aid
+                det_html, det_final = _try_fetch(_look_url(answer_id))
+                if det_html and not dom.is_login(det_html, det_final):
+                    final_detail_url = det_final
+                    questions = dom.parse_questions(det_html, det_final, download)
+        if det_html and not dom.is_login(det_html, det_final):
+            det_root = dom.parse(det_html)
+            extra_qids = _extract_exam_question_link_ids(det_html, root=det_root)
+            seen_qids = {q['id'] for q in questions}
+            missing_qids = [qlid for qlid in extra_qids[:200] if qlid not in seen_qids]
+            if missing_qids:
+                extra_urls = [_look_url(answer_id, qlid) for qlid in missing_qids]
                 if http_pool.supports_concurrency(context) and len(extra_urls) > 1:
                     with ThreadPoolExecutor(max_workers=4) as qpool:
                         sub_pages = list(qpool.map(_try_fetch, extra_urls))
                 else:
                     sub_pages = [_try_fetch(eu) for eu in extra_urls]
-                for sm, sf in sub_pages:
-                    if not sm:
+                failed = []
+                for qlid, eu, (sm, sf) in zip(missing_qids, extra_urls, sub_pages):
+                    if not sm or dom.is_login(sm, sf):
+                        if not sm:
+                            failed.append((qlid, eu))
                         continue
-                    for sq in dom.parse_questions(sm, sf, download):
+                    parsed_sq = dom.parse_questions(sm, sf, download)
+                    if not parsed_sq:
+                        failed.append((qlid, eu))
+                        continue
+                    for sq in parsed_sq:
                         if sq['id'] not in seen_qids:
                             seen_qids.add(sq['id'])
                             questions.append(sq)
+                if 1 <= len(failed) <= 5:
+                    for qlid, eu in failed:
+                        sm, sf = _try_fetch(eu)
+                        if not sm or dom.is_login(sm, sf):
+                            continue
+                        for sq in dom.parse_questions(sm, sf, download):
+                            if sq['id'] not in seen_qids:
+                                seen_qids.add(sq['id'])
+                                questions.append(sq)
+            if extra_qids and questions:
+                order_map = {qlid: idx for idx, qlid in enumerate(extra_qids)}
+                questions.sort(key=lambda q: order_map.get(str(q.get('id')), len(order_map)))
 
     pc_notes_url = (
         f'https://{host}{prefix}/exam/test/examcode/examnotes?courseId={cid}&classId={clazz}&examId={exam_id}'
@@ -2582,17 +2664,24 @@ def read_exam_content(context, record, stats, *, catalog=None):
     record['answer_url'] = pc_notes_url
     record['work_url'] = pc_notes_url
     if questions:
+        expected_total = len(extra_qids) if extra_qids else len(questions)
+        complete = len(questions) >= expected_total
         record.pop('degradation_card', None)
         record['questions'] = questions
         record['question_count'] = len(questions)
         record['requirements'] = '\n\n'.join(q['text'] for q in questions)
         record['content_version'] = CONTENT_VERSION
         record['content_status'] = 'ready'
-        record['content_complete'] = True
+        record['content_complete'] = complete
+        record['content_warnings'] = [] if complete else [f'试卷共 {expected_total} 题，当前仅读取到 {len(questions)} 题，建议重新读取']
         record['content_last_read'] = now_iso()
         record['content_entry_checked'] = final_detail_url
     else:
-        record['content_status'] = '考试题目暂未返回，已同步当前状态'
+        det_text = dom.clean_text(dom.parse(det_html)) if det_html else ''
+        if '不允许查看' in det_text:
+            record['content_status'] = '老师设置了不允许提前查看试卷题目，请前往学习通进入考试'
+        else:
+            record['content_status'] = '考试题目暂未返回，已同步当前状态'
     update_field_sources(record)
 
 
@@ -2967,7 +3056,7 @@ def check_submission(key, on_auth=None, wait=True):
                             selected['status_checked_at'] = now_iso()
                         except Exception:
                             pass
-                        answer_id = answer_id or pc_info.get('exam_answer_id') or ''
+                        answer_id = _clean_exam_answer_id(pc_info.get('exam_answer_id')) or _clean_exam_answer_id(answer_id)
                         if pc_info.get('status') not in {'pending', 'submitted'} and answer_id:
                             look_url = f'https://{host}{prefix}/exam/phone/look?courseId={cid}&classId={clazz}&examId={exam_id}&examAnswerId={answer_id}' + (f'&cpi={cpi}' if cpi else '')
                             try:
@@ -3224,6 +3313,8 @@ def _run_single_refresh_pass(context, state, stats, force_key, verified_sites):
     selected = state['assignments'].get(force_key) or {}
     if selected.get('source_kind') == lab.SOURCE_KIND:
         collect_lab_reports(context, state, stats, only=force_key)
+        reconcile_aliases(state)
+    elif selected.get('source_kind') == 'exam':
         reconcile_aliases(state)
     else:
         ids = course_ids(selected)

@@ -391,6 +391,35 @@ def _media_hints(node):
     return hints
 
 
+def _infer_blank_count(text, stem=None):
+    """Infer fill-in-the-blank slot count on read-only pages without input controls."""
+    raw = str(text or '')
+    underscores = re.findall(r'_{3,}|＿{2,}', raw)
+    if underscores:
+        return min(len(underscores), 20)
+    parens = re.findall(r'[（(][\s\u3000]{2,}[）)]', raw)
+    if parens:
+        return min(len(parens), 20)
+    if stem is not None:
+        empty_u = [u for u in stem.all('u') if not clean_text(u) and len(u.text()) >= 2]
+        if empty_u:
+            return min(len(empty_u), 20)
+    return 1
+
+
+_BADGE_TYPE_KEYWORDS = [
+    ('不定项', 'multiple'), ('多选', 'multiple'), ('单选', 'single'), ('判断', 'judgment'), ('填空', 'blank'),
+    ('简答', 'essay'), ('论述', 'essay'), ('计算', 'essay'), ('问答', 'essay'), ('名词解释', 'essay'),
+    ('分析', 'essay'), ('主观', 'essay'), ('作文', 'essay'), ('写作', 'essay'), ('材料', 'essay'),
+    ('完形', 'compound'), ('阅读', 'compound'), ('复合', 'compound'),
+    ('连线', 'matching'), ('排序', 'ordering'), ('口语', 'oral'), ('程序', 'coding'), ('编程', 'coding'),
+]
+_TYPE_TO_CODE = {
+    'single': '0', 'multiple': '1', 'blank': '2', 'judgment': '3', 'essay': '4',
+    'compound': '9', 'matching': '10', 'ordering': '11', 'oral': '12', 'coding': '13',
+}
+
+
 def parse_questions(markup, base_url='', asset=None):
     root = parse(markup)
     result = []
@@ -411,20 +440,38 @@ def parse_questions(markup, base_url='', asset=None):
             continue
         code = f.get('type' + qid, f.get('answertype' + qid, f.get('questionType', f.get('questionDataType', ''))))
         kind = TYPE_MAP.get(code) or SPECIAL_TYPE_MAP.get(code) or 'unsupported'
-        heading = n.first(cls='mark_name') or n.first(cls='titType') or n.first(cls='stemGray') or n.first(cls='stemDiv') or stem
-        type_text = n.attrs.get('typename', '') + ' ' + clean_text(heading)[:70]
+        heading = (
+            _outer_first('mark_name')
+            or _outer_first('titType')
+            or _outer_first('stemGray')
+            or _outer_first('stemDiv')
+            or _outer_first('tit')
+            or stem
+        )
+        heading_text = clean_text(heading)
+        type_text = n.attrs.get('typename', '') + ' ' + heading_text[:70]
         if not code:
-            for label, value in [
-                ('多选', 'multiple'), ('单选', 'single'), ('判断', 'judgment'), ('填空', 'blank'),
-                ('简答', 'essay'), ('论述', 'essay'), ('计算', 'essay'),
-                ('完形', 'compound'), ('阅读', 'compound'), ('复合', 'compound'),
-                ('连线', 'matching'), ('排序', 'ordering'), ('口语', 'oral'), ('程序', 'coding'), ('编程', 'coding'),
-            ]:
-                if label in type_text:
-                    kind = value
-                    code = {'single': '0', 'multiple': '1', 'blank': '2', 'judgment': '3', 'essay': '4',
-                            'compound': '9', 'matching': '10', 'ordering': '11', 'oral': '12', 'coding': '13'}[kind]
-                    break
+            badge_m = re.match(r'^\s*(?:\d+\s*[.、．]\s*)?[(（【]\s*([^)）】]{1,24})[)）】]', heading_text)
+            badge_text = (n.attrs.get('typename', '') + ' ' + (badge_m.group(1) if badge_m else '')).strip()
+            matched_kind = None
+            if badge_text:
+                for label, value in _BADGE_TYPE_KEYWORDS:
+                    if label in badge_text:
+                        matched_kind = value
+                        break
+            if matched_kind is None:
+                for label, value in [
+                    ('多选', 'multiple'), ('单选', 'single'), ('判断', 'judgment'), ('填空', 'blank'),
+                    ('简答', 'essay'), ('论述', 'essay'), ('计算', 'essay'),
+                    ('完形', 'compound'), ('阅读', 'compound'), ('复合', 'compound'),
+                    ('连线', 'matching'), ('排序', 'ordering'), ('口语', 'oral'), ('程序', 'coding'), ('编程', 'coding'),
+                ]:
+                    if label in type_text:
+                        matched_kind = value
+                        break
+            if matched_kind is not None:
+                kind = matched_kind
+                code = _TYPE_TO_CODE[kind]
         elif code.isdigit() and int(code) > 8 and kind == 'unsupported':
             for label, value in [('完形', 'compound'), ('阅读', 'compound'), ('连线', 'matching'), ('排序', 'ordering'), ('口语', 'oral'), ('程序', 'coding'), ('编程', 'coding')]:
                 if label in type_text:
@@ -482,7 +529,7 @@ def parse_questions(markup, base_url='', asset=None):
         type_label = '论文题' if (kind == 'essay' and '论文' in f'{type_text} {text}') else TYPE_LABELS[kind]
         item = {'id': qid, 'type': kind, 'type_code': code, 'label': type_label, 'text': text,
                 'html': safe_html(stem, base_url, asset), 'options': options, 'blank_names': blank_names,
-                'blank_count': len(blank_names) or (1 if kind == 'blank' else 0), 'signature': signature}
+                'blank_count': len(blank_names) or (_infer_blank_count(text, stem) if kind == 'blank' else 0), 'signature': signature}
         if sub_questions:
             item['sub_questions'] = sub_questions
             sub_text = '\n'.join(f'({s["index"]}) {s["text"]}' for s in sub_questions if s.get('text'))
