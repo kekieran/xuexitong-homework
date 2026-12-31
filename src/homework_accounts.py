@@ -208,7 +208,7 @@ def _close_cdp_browser_if_profile(target_profile: Path) -> None:
     closed_browser = False
     try:
         with sync_playwright() as p:
-            browser = runtime.connect_browser_direct(p, engine.CHAOXING_CDP_URL, timeout=450)
+            browser = runtime.connect_browser_direct(p, engine.CHAOXING_CDP_URL, timeout=1200)
             session = browser.new_browser_cdp_session()
             try:
                 cmd = session.send('SystemInfo.getInfo').get('commandLine', '')
@@ -240,9 +240,78 @@ def _close_cdp_browser_if_profile(target_profile: Path) -> None:
     except Exception:
         pass
     if closed_browser and hasattr(runtime, 'cdp_endpoint_alive'):
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and runtime.cdp_endpoint_alive(engine.CHAOXING_CDP_URL, timeout=0.15):
             time.sleep(0.05)
+
+
+def close_other_account_cdp_browser(active_profile: Path, *, base_dir: Path | str | None = None) -> bool:
+    """Close this app's CDP browser if it belongs to a different account profile.
+
+    Returns True only when a stale account browser belonging to this app was
+    closed and the debugging endpoint is no longer alive.
+    """
+    try:
+        import homework_engine as engine
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return False
+    if not (hasattr(runtime, 'cdp_endpoint_alive') and runtime.cdp_endpoint_alive(engine.CHAOXING_CDP_URL, timeout=0.25)):
+        return False
+    try:
+        root = base_data_dir(base_dir).resolve()
+        active_resolved = Path(active_profile).resolve()
+        legacy_profile = (root / 'browser_data').resolve()
+        accts_root = accounts_root(root).resolve()
+    except OSError:
+        return False
+    closed_browser = False
+    try:
+        with sync_playwright() as p:
+            browser = runtime.connect_browser_direct(p, engine.CHAOXING_CDP_URL, timeout=1200)
+            session = browser.new_browser_cdp_session()
+            try:
+                cmd = session.send('SystemInfo.getInfo').get('commandLine', '')
+                args = runtime._windows_argv(cmd) if os.name == 'nt' else cmd.split()
+                profile = next((v.split('=', 1)[1] for v in args if v.startswith('--user-data-dir=')), None)
+                if not profile:
+                    return False
+                running_profile = Path(profile).resolve()
+                if running_profile == active_resolved:
+                    return False
+                belongs_to_app = (running_profile == legacy_profile) or running_profile.is_relative_to(accts_root)
+                if not belongs_to_app:
+                    return False
+                targets = session.send('Target.getTargets').get('targetInfos', [])
+                pages = [t for t in targets if t.get('type') == 'page']
+                has_local_ui = any(
+                    str(t.get('url') or '').startswith(('http://127.0.0.1:', 'http://localhost:'))
+                    for t in pages
+                )
+                if has_local_ui:
+                    for item in pages:
+                        page_url = str(item.get('url') or '')
+                        if not page_url.startswith(('http://127.0.0.1:', 'http://localhost:')):
+                            try:
+                                session.send('Target.closeTarget', {'targetId': item.get('targetId')})
+                            except Exception:
+                                pass
+                    return False
+                session.send('Browser.close')
+                closed_browser = True
+            finally:
+                try:
+                    session.detach()
+                except Exception:
+                    pass
+    except Exception:
+        return False
+    if closed_browser and hasattr(runtime, 'cdp_endpoint_alive'):
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and runtime.cdp_endpoint_alive(engine.CHAOXING_CDP_URL, timeout=0.15):
+            time.sleep(0.05)
+        return not runtime.cdp_endpoint_alive(engine.CHAOXING_CDP_URL, timeout=0.15)
+    return closed_browser
 
 
 def apply_active_paths(acct_id: str | None = None, *, base_dir: Path | str | None = None,
@@ -266,6 +335,13 @@ def apply_active_paths(acct_id: str | None = None, *, base_dir: Path | str | Non
         old_profile = getattr(runtime, 'PROFILE_DIR', None)
         if close_old_browser and old_profile and Path(old_profile).resolve() != profile_dir.resolve():
             _close_cdp_browser_if_profile(Path(old_profile))
+            try:
+                engine_mod = sys.modules.get('homework_engine')
+                if (engine_mod is not None and hasattr(runtime, 'cdp_endpoint_alive')
+                        and runtime.cdp_endpoint_alive(engine_mod.CHAOXING_CDP_URL, timeout=0.15)):
+                    close_other_account_cdp_browser(profile_dir, base_dir=root_dir)
+            except Exception:
+                pass
 
         runtime.PROFILE_DIR = profile_dir
 

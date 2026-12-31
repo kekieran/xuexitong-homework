@@ -253,7 +253,14 @@ def open_assignment(key):
         context = None
         try:
             context = standard._open_fill_context(playwright, backend)
-            authenticated = authenticated_record(context, record)
+            try:
+                authenticated = authenticated_record(context, record)
+            except Exception as exc:
+                if 'LOGIN_REQUIRED' in str(exc) and standard._restore_session_headless(backend, playwright=playwright):
+                    standard._sync_session_cookies(context, backend)
+                    authenticated = authenticated_record(context, record)
+                else:
+                    raise
             _open_original(context, authenticated, backend=backend)
             return {'message': '已打开作业'}
         except Exception as exc:

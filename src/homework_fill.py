@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import mimetypes
 import re
+import sys
 import time
 from collections import Counter
 from datetime import datetime
@@ -669,9 +670,134 @@ def _attachment_page_editable(page, questions, answers):
     return found
 
 
+def _cookie_uid(cookies) -> str:
+    if not isinstance(cookies, list):
+        return ''
+    for item in cookies:
+        if not isinstance(item, dict) or item.get('name') not in ('_uid', 'UID'):
+            continue
+        if 'chaoxing' not in str(item.get('domain') or '').lower():
+            continue
+        value = str(item.get('value') or '').strip()
+        if value.isdigit():
+            return value
+    return ''
+
+
+def _sync_session_cookies(context, backend) -> bool:
+    """Sync the active account's browser_session.json cookies into `context`."""
+    state = backend.read_json(backend.DATA_DIR / 'browser_session.json', {})
+    cookies = state.get('cookies') if isinstance(state, dict) else None
+    if not cookies:
+        return False
+    session_uid = _cookie_uid(cookies)
+    if session_uid and hasattr(context, 'cookies'):
+        try:
+            existing = context.cookies()
+        except Exception:
+            existing = None
+        if isinstance(existing, list):
+            existing_uid = _cookie_uid(existing)
+            if existing_uid and existing_uid != session_uid and hasattr(context, 'clear_cookies'):
+                try:
+                    import homework_school as school
+                except Exception:
+                    school = None
+                domains = set()
+                for item in existing:
+                    if not isinstance(item, dict):
+                        continue
+                    d = str(item.get('domain') or '').strip()
+                    if not d:
+                        continue
+                    host = d.lstrip('.').lower()
+                    if ('chaoxing.com' in host
+                            or (school is not None and (school.is_school_host(host) or school.is_school_auth_host(host)))):
+                        domains.add(d)
+                if domains:
+                    for d in domains:
+                        try:
+                            context.clear_cookies(domain=d)
+                        except TypeError:
+                            try:
+                                context.clear_cookies()
+                            except Exception:
+                                pass
+                            break
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        context.clear_cookies()
+                    except Exception:
+                        pass
+    try:
+        context.add_cookies(cookies)
+        return True
+    except Exception:
+        added = False
+        for cookie in cookies:
+            if not isinstance(cookie, dict):
+                continue
+            try:
+                context.add_cookies([cookie])
+                added = True
+            except Exception:
+                pass
+        return added
+
+
+def _has_session_cookies(backend) -> bool:
+    try:
+        state = backend.read_json(backend.DATA_DIR / 'browser_session.json', {})
+        return bool(isinstance(state, dict) and state.get('cookies'))
+    except Exception:
+        return False
+
+
+def _restore_session_headless(b, *, playwright=None, force=False) -> bool:
+    """Silently refresh the active account's browser_session.json via saved credentials."""
+    if not (callable(getattr(b, 'open_context', None)) and callable(getattr(b, 'close_context', None))):
+        return False
+    try:
+        import homework_auth as auth
+        if not auth.credential_info().get('saved'):
+            return False
+        if not any(auth.can_attempt_restore(name) for name in auth.SITES):
+            return False
+        use_force = bool(force and all(auth.can_attempt_restore(name) for name in auth.SITES))
+        app_mod = sys.modules.get('homework_app')
+        on_state = getattr(app_mod, 'set_auth', None) if app_mod is not None else None
+        progress = getattr(b, 'PROGRESS', lambda message: None)
+
+        def _run(pw):
+            headless_ctx = b.open_context(pw, headless=True)
+            try:
+                return auth.status(
+                    restore=True,
+                    force_restore=use_force,
+                    context=headless_ctx,
+                    progress=progress,
+                    on_state=on_state,
+                )
+            finally:
+                b.close_context(headless_ctx)
+
+        if playwright is not None:
+            res = _run(playwright)
+        else:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                res = _run(pw)
+        return bool(isinstance(res, dict) and any((res.get('sites') or {}).values()))
+    except Exception:
+        return False
+
+
 def _open_fill_context(playwright, backend, timeout=12):
     """Wait for the dedicated browser instead of opening a disposable fallback."""
     deadline = time.monotonic() + timeout
+    recovered_stale = False
     while True:
         try:
             browser = backend.runtime.connect_browser_direct(playwright, backend.CHAOXING_CDP_URL, timeout=1000)
@@ -680,18 +806,74 @@ def _open_fill_context(playwright, backend, timeout=12):
                 raise RuntimeError('尚未连接到专用学习通窗口，请重新打开后再填入。')
             time.sleep(0.05)
             continue
-        backend.runtime.verify_browser_profile(browser)
+        try:
+            backend.runtime.verify_browser_profile(browser)
+        except RuntimeError:
+            if not recovered_stale:
+                recovered_stale = True
+                try:
+                    import homework_accounts
+                    closed = homework_accounts.close_other_account_cdp_browser(backend.runtime.PROFILE_DIR)
+                except Exception:
+                    closed = False
+                if closed:
+                    if callable(getattr(backend, 'ensure_chrome', None)):
+                        backend.ensure_chrome(app=False)
+                    deadline = max(deadline, time.monotonic() + timeout)
+                    continue
+            raise
         if not browser.contexts:
             if time.monotonic() >= deadline:
                 raise RuntimeError('专用学习通窗口尚未就绪，请重新打开后再填入。')
             time.sleep(0.05)
             continue
         context = browser.contexts[0]
-        state = backend.read_json(backend.DATA_DIR / 'browser_session.json', {})
-        if state.get('cookies'):
-            context.add_cookies(state['cookies'])
+        _sync_session_cookies(context, backend)
         backend.CONNECTED_BROWSER = browser
         return context
+
+
+def _open_page_in_context(b, context, url, *, title=None, playwright=None, allow_restore=True):
+    """Open or reuse `url` inside `context`, restoring an expired session once if redirected to login."""
+    matches = [pg for pg in context.pages if getattr(pg, 'url', '') == url]
+    blanks = [pg for pg in context.pages if runtime.is_blank_or_loading_url(getattr(pg, 'url', ''))]
+    page = matches[-1] if matches else (blanks[-1] if blanks else context.new_page())
+    if not matches:
+        runtime.show_loading_splash(page, title)
+    _activate_page(b, context, page)
+    if not matches:
+        page.goto(url, wait_until='domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+    else:
+        page.wait_for_load_state('domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+    current_url = getattr(page, 'url', '') or ''
+    try:
+        markup = page.content()
+    except Exception:
+        markup = ''
+    if allow_restore and isinstance(markup, str) and dom.is_login(markup, current_url):
+        progress = getattr(b, 'PROGRESS', None)
+        if callable(progress):
+            progress('登录状态已过期，正在自动恢复登录…')
+        if _restore_session_headless(b, playwright=playwright, force=True):
+            _sync_session_cookies(context, b)
+            page.goto(url, wait_until='domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+    return page
+
+
+def _open_in_browser(b, url, *, title=None, allow_restore=True):
+    """Ensure the active account's browser is running with synced cookies and open `url`."""
+    from playwright.sync_api import sync_playwright
+    if allow_restore and not _has_session_cookies(b):
+        _restore_session_headless(b)
+    b.ensure_chrome(app=False)
+    with sync_playwright() as p:
+        context = None
+        try:
+            context = _open_fill_context(p, b)
+            _open_page_in_context(b, context, url, title=title, playwright=p, allow_restore=allow_restore)
+        finally:
+            if context is not None:
+                b.close_context(context)
 
 
 def _wait_for_answer_editors(page, questions, answers):
@@ -770,37 +952,77 @@ def open_assignment(key):
         if record.get('source_kind') == 'exam':
             exam_url = record.get('answer_url') or record.get('work_url') or _entry(record)
             if exam_url and dom.platform_url(exam_url):
-                b.ensure_chrome(exam_url, app=False)
+                _open_in_browser(b, exam_url, title=record.get('title'))
                 return {'message': '已打开学习通考试页面'}
         if record.get('source_kind') == 'renwu_task' and record.get('answer_url') and dom.platform_url(record['answer_url']):
-            b.ensure_chrome(record['answer_url'], app=False)
+            _open_in_browser(b, record['answer_url'], title=record.get('title'))
             return {'message': '已打开学习通分组/实践任务页面'}
         entry = _entry(record)
         from homework_navigation import resolve_work_page
+        from playwright.sync_api import sync_playwright
         final, error = None, None
+        restored = False
+        b.ensure_chrome(app=False)
         open_fast = getattr(b, '_open_fast_or_browser_context', None)
-        fast_ctx = open_fast(True) if callable(open_fast) else None
-        if fast_ctx is not None:
-            try:
-                _, final = resolve_work_page(fast_ctx, record, b.fetch_html)
-            except Exception:
-                final = None
-            finally:
-                fast_ctx.close()
-        if final is None:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                context = b.open_context(p, headless=False)
+        if callable(open_fast):
+            fast_ctx = open_fast(True)
+            if fast_ctx is None:
+                restored = _restore_session_headless(b)
+                if restored:
+                    fast_ctx = open_fast(True)
+            if fast_ctx is not None:
                 try:
-                    _, final = resolve_work_page(context, record, b.fetch_html)
+                    _, final = resolve_work_page(fast_ctx, record, b.fetch_html)
                 except Exception as exc:
-                    error = exc
+                    final = None
+                    if not restored and 'LOGIN_REQUIRED' in str(exc):
+                        fast_ctx.close()
+                        fast_ctx = None
+                        restored = _restore_session_headless(b)
+                        if restored:
+                            fast_ctx = open_fast(True)
+                            if fast_ctx is not None:
+                                try:
+                                    _, final = resolve_work_page(fast_ctx, record, b.fetch_html)
+                                except Exception:
+                                    final = None
                 finally:
+                    if fast_ctx is not None:
+                        fast_ctx.close()
+        with sync_playwright() as p:
+            context = None
+            try:
+                context = _open_fill_context(p, b)
+                if final is None:
+                    try:
+                        _, final = resolve_work_page(context, record, b.fetch_html)
+                    except Exception as exc:
+                        if not restored and 'LOGIN_REQUIRED' in str(exc):
+                            restored = _restore_session_headless(b, playwright=p)
+                            if restored:
+                                _sync_session_cookies(context, b)
+                                try:
+                                    _, final = resolve_work_page(context, record, b.fetch_html)
+                                except Exception as retry_exc:
+                                    error = retry_exc
+                            else:
+                                error = exc
+                        else:
+                            error = exc
+                # Exactly one window: the verified do-homework page. The stored entry
+                # usually lands on a notice, list or redirect page, so opening it first
+                # left a second, wrong window behind on every click.
+                _open_page_in_context(
+                    b,
+                    context,
+                    final or entry,
+                    title=record.get('title'),
+                    playwright=p,
+                    allow_restore=not restored,
+                )
+            finally:
+                if context is not None:
                     b.close_context(context)
-        # Exactly one window: the verified do-homework page. The stored entry
-        # usually lands on a notice, list or redirect page, so opening it first
-        # left a second, wrong window behind on every click.
-        b.ensure_chrome(final or entry, app=False)
         if error:
             raise error
     return {'message': '已打开作业'}
@@ -1063,6 +1285,14 @@ def _fill_exam_assignment(b, record, answers):
                     _activate_page(b, context, notes_page)
                     if exam_url and dom.platform_url(exam_url):
                         notes_page.goto(exam_url, wait_until='domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+                        try:
+                            notes_markup = notes_page.content()
+                        except Exception:
+                            notes_markup = ''
+                        if isinstance(notes_markup, str) and dom.is_login(notes_markup, getattr(notes_page, 'url', '') or ''):
+                            if _restore_session_headless(b, playwright=p, force=True):
+                                _sync_session_cookies(context, b)
+                                notes_page.goto(exam_url, wait_until='domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
                 else:
                     _activate_page(b, context, notes_page)
                     notes_page.wait_for_load_state('domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
@@ -1101,7 +1331,7 @@ def _fill_assignment(key):
     if b.effective_record(record).get('local_settings', {}).get('completed'):
         return {'filled': [], 'skipped': [], 'message': '此作业已在本机标记完成，请先撤销该标记再填入。'}
     if record.get('source_kind') == 'renwu_task' and record.get('answer_url') and dom.platform_url(record['answer_url']):
-        b.ensure_chrome(record['answer_url'], app=False)
+        _open_in_browser(b, record['answer_url'], title=record.get('title'))
         skipped = [str(q.get('id')) for q in record.get('questions', []) if q.get('id')]
         return {'filled': [], 'skipped': skipped, 'message': '已打开学习通分组/实践任务页面，请在网页中填写或上传附件后提交。'}
     draft = b.load_draft(key)
@@ -1197,7 +1427,12 @@ def _fill_assignment(key):
                 phase = 'verify'
                 markup = page.content()
                 if dom.is_login(markup, page.url):
-                    return {'filled': [], 'skipped': [], 'message': '学习通登录已失效，请在打开的窗口登录，再重试填入。'}
+                    if _restore_session_headless(b, playwright=p, force=True):
+                        _sync_session_cookies(context, b)
+                        page.goto(url, wait_until='domcontentloaded', timeout=PAGE_LOAD_TIMEOUT_MS)
+                        markup = page.content()
+                    if dom.is_login(markup, page.url):
+                        return {'filled': [], 'skipped': [], 'message': '学习通登录已失效，请在打开的窗口登录，再重试填入。'}
                 if not _identity_matches(record, markup, page.url):
                     return {'filled': [], 'skipped': [], 'message': '作业身份与已保存答案不一致，已停止填入。'}
                 b.update_metadata(record, markup, page.url)

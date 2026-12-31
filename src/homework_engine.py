@@ -3823,6 +3823,23 @@ def ensure_chrome(url=None, app=False):
             return
         with sync_playwright() as playwright:
             browser = runtime.connect_browser_direct(playwright, CHAOXING_CDP_URL, timeout=1000)
+            if (login_page_platform(url) is None
+                    and isinstance(getattr(browser, 'contexts', None), list)
+                    and browser.contexts):
+                runtime.verify_browser_profile(browser)
+                state = read_json(DATA_DIR / 'browser_session.json', {})
+                cookies = state.get('cookies') if isinstance(state, dict) else None
+                if cookies:
+                    context = browser.contexts[0]
+                    try:
+                        context.add_cookies(cookies)
+                    except Exception:
+                        for cookie in cookies:
+                            if isinstance(cookie, dict):
+                                try:
+                                    context.add_cookies([cookie])
+                                except Exception:
+                                    pass
             runtime.open_visible_url(browser, url, app=False)
         return
     if hasattr(runtime, '_allow_foreground_window'):
