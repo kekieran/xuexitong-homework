@@ -332,8 +332,13 @@ def _school_entry(context, record, markup, url, fetch_html):
 
 _ALIAS_TARGET_PATHS = {
     '/mooc-ans/mooc2/work/view',
+    '/mooc2/work/view',
+    '/mooc-ans/mooc2/work/preview',
+    '/mooc2/work/preview',
     '/mooc-ans/mooc2/work/dowork',
+    '/mooc2/work/dowork',
     '/mooc-ans/work/dohomeworknew',
+    '/work/dohomeworknew',
     '/mooc-ans/work/phone/task-work',
     '/work/phone/task-work',
     '/mooc-ans/work/phone/dohomework',
@@ -378,12 +383,25 @@ def _redirect_aliases(record, entry, final, markup, prev_final=''):
     f = {str(k).lower(): v for k, v in dom.fields(dom.parse(markup)).items() if k}
     parts = work.split(':')
     form_pair = (f.get('courseid'), f.get('classid', f.get('clazzid')), f.get('workid'))
-    # Some mobile closed/expired tip pages ("已过时效，不能操作!") omit hidden form inputs;
-    # when both entry and final URL share exact host/course/class and taskrefId->workId, allow URL proof.
+    # Some mobile closed/expired tip pages ("已过时效，不能操作!") and read-only
+    # /mooc2/work/preview pages omit hidden form inputs; when both entry and final
+    # URL share exact host/course/class, accept matching taskrefId/workId (or, for
+    # preview pages only, a unique matching h2.mark_title).
     if form_pair != (parts[1], parts[2], parts[4]):
         if any(form_pair):
             return set()
-        if not (start_path.endswith('/work/phone/task-work') and task.rsplit(':', 1)[-1] == parts[4]):
+        end_path = end.path.lower()
+        same_id = (task.rsplit(':', 1)[-1] == parts[4])
+        if end_path.endswith('/mooc2/work/preview'):
+            title_ok = False
+            if not same_id:
+                rec_title = shared.compact_title(record.get('title'))
+                nodes = dom.parse(markup).all('h2', cls='mark_title')
+                page_titles = {shared.compact_title(dom.clean_text(n)) for n in nodes if dom.clean_text(n).strip()}
+                title_ok = bool(rec_title and len(page_titles) == 1 and next(iter(page_titles)) == rec_title)
+            if not (same_id or title_ok):
+                return set()
+        elif not (start_path.endswith('/work/phone/task-work') and same_id):
             return set()
     if any(x.rsplit(':', 1)[0] == work.rsplit(':', 1)[0] and x != work for x in known):
         return set()
@@ -413,7 +431,7 @@ def _direct_work_priority(url, known_ids, *, prefer_view=False):
         return 0
     if '/dohomework' in path:
         return 2 if '/phone/' in path else 1
-    if prefer_view and ('/selectworkquestionyipiyue' in path or '/mooc2/work/view' in path or '/work/viewwork' in path):
+    if prefer_view and ('/selectworkquestionyipiyue' in path or '/mooc2/work/view' in path or '/mooc2/work/preview' in path or '/work/viewwork' in path):
         if '/selectworkquestionyipiyue' in path and '/phone/' in path and 'isreport=false' not in url.lower():
             return None
         return 3 if url_ids else None

@@ -501,7 +501,7 @@ def _fill_platform_choice(root, question, expected, allowed):
 
 def _read_only_url(url):
     path = url.split('?', 1)[0].lower().rstrip('/')
-    return bool(re.search(r'/work/view(?:report)?(?:/|$)', path) or any(part in path for part in ('viewwork', 'workreport', 'viewanswer', 'selectworkquestion')))
+    return bool(re.search(r'/work/(?:view(?:report)?|preview)(?:/|$)', path) or any(part in path for part in ('viewwork', 'workreport', 'viewanswer', 'selectworkquestion')))
 
 
 def fill_page(page, questions, answers, progress=None):
